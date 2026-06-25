@@ -10,7 +10,7 @@ fieldnames = [
 
 def player_innings_producer():
     # 1. Open the target output file context cleanly 
-    with open("player_innigs_flat.csv", mode="w", newline="", encoding="utf-8") as outfile:
+    with open("player_innings_flat.csv", mode="w", newline="", encoding="utf-8") as outfile:
         writer = csv.DictWriter(outfile, fieldnames=fieldnames)
         writer.writeheader()
         
@@ -83,3 +83,8 @@ def player_innings_producer():
 # Execute the extraction script pipeline
 player_innings_producer()
 print("Flattening completed successfully! File saved as 'player_innigs_flat.csv'.")
+
+df = pd.read_csv('player_innings_flat.csv')
+df_sorted = df.sort_values(by='date', ascending=True)
+df_sorted.to_csv('sorted_playe_innings.csv', index=False)
+
