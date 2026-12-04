@@ -379,28 +379,41 @@ class InningsEncoderDecoder(nn.Module):
             cfg, embedding=self.shared_embedding
         )
 
-        # 1st-innings heads: [enc_seq, cum_score/250, balls_rem/120, wkts_in_hand/10, cur_rr/24]
-        enc_head_in = cfg.d_model + 4
+        # 1st-innings heads
+        # total_head: [enc_seq, cum_score, balls_rem, wkts_in_hand, cur_rr, venue_par, post_impact]
+        enc_total_in = cfg.d_model + 6
         self.enc_total_head = nn.Sequential(
-            nn.Linear(enc_head_in, cfg.d_model // 2),
+            nn.Linear(enc_total_in, cfg.d_model // 2),
             nn.GELU(),
             nn.Dropout(cfg.dropout),
             nn.Linear(cfg.d_model // 2, 1),
         )
+        # win_head: [enc_seq, cum_score, proj_total, venue_par, proj_minus_par, balls_rem, wkts, cur_rr, post_impact, toss]
+        enc_win_in = cfg.d_model + 9
         self.enc_win_head = nn.Sequential(
-            nn.Linear(enc_head_in, cfg.d_model // 2),
+            nn.Linear(enc_win_in, cfg.d_model),
+            nn.LayerNorm(cfg.d_model),
+            nn.GELU(),
+            nn.Dropout(cfg.dropout),
+            nn.Linear(cfg.d_model, cfg.d_model // 2),
             nn.GELU(),
             nn.Dropout(cfg.dropout),
             nn.Linear(cfg.d_model // 2, 1),
         )
 
-        # Pre-delivery query for ball t+1 in 2nd innings
+        # Pre-delivery query encoder shared across 1st and 2nd innings next-ball heads
         next_query_in_dim = 3 * cfg.d_player + NUM_NEXT_CONTINUOUS_FEATURES
         self.next_query_proj = nn.Sequential(
             nn.Linear(next_query_in_dim, cfg.d_model),
             nn.LayerNorm(cfg.d_model),
             nn.GELU(),
             nn.Dropout(cfg.dropout),
+        )
+        self.enc_outcome_head = nn.Sequential(
+            nn.Linear(2 * cfg.d_model, cfg.d_model),
+            nn.GELU(),
+            nn.Dropout(cfg.dropout),
+            nn.Linear(cfg.d_model, NUM_OUTCOME_CLASSES),
         )
         self.outcome_head = nn.Sequential(
             nn.Linear(2 * cfg.d_model, cfg.d_model),
@@ -443,18 +456,47 @@ class InningsEncoderDecoder(nn.Module):
         enc_out = self.encoder(enc_batch, return_attentions=return_attentions)
         enc_seq = enc_out["sequence_output"]
 
-        # 1st-innings live projected final total & 1st-innings batting team win probability
-        enc_cum_score = enc_batch["cont_features"][:, :, 7:8]
+        # 1st-innings live projected final total & par-aware win probability
+        enc_cont = enc_batch["cont_features"]
+        enc_cum_score = enc_cont[:, :, 7:8]
+        enc_toss_bat = enc_cont[:, :, 13:14]
+        enc_post_impact = enc_cont[:, :, 14:15]
+        enc_par_norm = enc_cont[:, :, 19:20]
         enc_state_tail = enc_batch["chase_state"][:, :, 1:4]  # balls_rem, wkts_in_hand, cur_rr
-        enc_head_in = torch.cat([enc_seq, enc_cum_score, enc_state_tail], dim=-1)
-        raw_rem_runs = F.softplus(self.enc_total_head(enc_head_in))
-        # Clamp remaining runs to 0 when innings is finished (balls_rem == 0 or wkts_in_hand == 0)
+
+        enc_total_in = torch.cat(
+            [enc_seq, enc_cum_score, enc_state_tail, enc_par_norm, enc_post_impact], dim=-1
+        )
+        raw_rem_runs = F.softplus(self.enc_total_head(enc_total_in))
         enc_active = (
             (enc_state_tail[:, :, 0:1] > 0.0) & (enc_state_tail[:, :, 1:2] > 0.0)
         )
         enc_rem_runs = torch.where(enc_active, raw_rem_runs, torch.zeros_like(raw_rem_runs))
-        enc_proj_total = (enc_cum_score + enc_rem_runs).squeeze(-1)
-        enc_win_prob = torch.sigmoid(self.enc_win_head(enc_head_in)).squeeze(-1)
+        enc_proj_total_col = enc_cum_score + enc_rem_runs
+        enc_proj_total = enc_proj_total_col.squeeze(-1)
+
+        proj_minus_par = enc_proj_total_col - enc_par_norm
+        enc_win_in = torch.cat(
+            [
+                enc_seq,
+                enc_cum_score,
+                enc_proj_total_col,
+                enc_par_norm,
+                proj_minus_par,
+                enc_state_tail,
+                enc_post_impact,
+                enc_toss_bat,
+            ],
+            dim=-1,
+        )
+        enc_win_prob = torch.sigmoid(self.enc_win_head(enc_win_in)).squeeze(-1)
+
+        enc_outcome_logits = None
+        if "enc_next_query" in batch:
+            enc_next_ctx = self._encode_next_query(batch["enc_next_query"])
+            enc_outcome_logits = self.enc_outcome_head(
+                torch.cat([enc_seq, enc_next_ctx], dim=-1)
+            )
 
         # 2nd-innings cross-attention decoder
         dec_out = self.decoder(
@@ -485,6 +527,7 @@ class InningsEncoderDecoder(nn.Module):
             "win_prob": win_prob,
             "enc_proj_total": enc_proj_total,
             "enc_win_prob": enc_win_prob,
+            "enc_outcome_logits": enc_outcome_logits,
             "encoder_memory": enc_seq,
             "first_innings_embedding": enc_out["pooled_embedding"],
             "decoder_sequence_output": dec_seq,
@@ -538,15 +581,25 @@ class InningsEncoderDecoder(nn.Module):
         else:
             enc_win_mse = outputs["enc_win_prob"].sum() * 0.0
 
+        if outputs.get("enc_outcome_logits") is not None and "target_enc_outcome" in batch:
+            enc_outcome_loss = F.cross_entropy(
+                outputs["enc_outcome_logits"].view(-1, NUM_OUTCOME_CLASSES),
+                batch["target_enc_outcome"].view(-1),
+                ignore_index=-100,
+            )
+        else:
+            enc_outcome_loss = outputs["enc_proj_total"].sum() * 0.0
+
         total_loss = (
             outcome_loss
             + self.win_loss_weight * win_mse
-            + self.enc_loss_weight * (enc_total_mse * 4.0 + enc_win_mse)
+            + self.enc_loss_weight * (0.5 * enc_outcome_loss + 4.0 * enc_total_mse + enc_win_mse)
         )
         return {
             "loss": total_loss,
             "outcome_loss": outcome_loss,
             "win_mse": win_mse,
+            "enc_outcome_loss": enc_outcome_loss,
             "enc_total_mse": enc_total_mse,
             "enc_win_mse": enc_win_mse,
         }

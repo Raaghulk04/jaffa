@@ -1,23 +1,27 @@
-"""Benchmark LightGBM vs. the Encoder-Decoder on the exact same 80/20 split."""
+"""Benchmark LightGBM, Transformer, and Ensemble on the exact same 80/20 split."""
 
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from typing import Any
 
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
+import torch
 from sklearn.metrics import log_loss
+from torch.utils.data import DataLoader
 
 from dataset import (
     InningsChaseDataset,
     MatchVocab,
+    collate_innings_pair_batch,
     load_filtered_matches,
     split_matches_random,
 )
+from encoder import InningsEncoderDecoder, ModelConfig
 from player_stats import PlayerFormIndex
+from train_encoder import move_batch_to_device
 
 
 def _flatten_chase_features(
@@ -74,12 +78,51 @@ def _flatten_chase_features(
     )
 
 
+def _collect_transformer_preds(
+    checkpoint_path: Path,
+    test_ds: InningsChaseDataset,
+    batch_size: int = 32,
+) -> tuple[np.ndarray, np.ndarray]:
+    device = torch.device("cpu")
+    ckpt = torch.load(checkpoint_path, map_location=device, weights_only=True)
+    cfg = ModelConfig.from_dict(ckpt["config"])
+    model = InningsEncoderDecoder(
+        cfg,
+        win_loss_weight=float(ckpt.get("win_loss_weight", 2.0)),
+        enc_loss_weight=float(ckpt.get("enc_loss_weight", 1.0)),
+    ).to(device)
+    model.load_state_dict(ckpt["model_state_dict"])
+    model.eval()
+
+    loader = DataLoader(
+        test_ds,
+        batch_size=batch_size,
+        shuffle=False,
+        collate_fn=collate_innings_pair_batch,
+    )
+    win_preds: list[np.ndarray] = []
+    out_probs: list[np.ndarray] = []
+
+    with torch.no_grad():
+        for raw_b in loader:
+            b = move_batch_to_device(raw_b, device)
+            out = model(b)
+            mask = b["dec"]["attention_mask"]
+            win_preds.append(out["win_prob"][mask].cpu().numpy())
+            out_probs.append(torch.softmax(out["outcome_logits"], dim=-1)[mask].cpu().numpy())
+
+    return np.concatenate(win_preds), np.vstack(out_probs)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Benchmark LightGBM against the Transformer on train_matches / test_matches."
+        description="Benchmark LightGBM, Transformer, and Ensemble on train_matches / test_matches."
     )
     parser.add_argument("--train-data", type=Path, default=Path("data/train_matches.json"))
     parser.add_argument("--test-data", type=Path, default=Path("data/test_matches.json"))
+    parser.add_argument(
+        "--checkpoint", type=Path, default=Path("data/encoder_decoder_checkpoint.pt")
+    )
     parser.add_argument("--val-frac", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
@@ -90,8 +133,17 @@ def main() -> None:
         train_suite, train_frac=1.0 - args.val_frac, seed=args.seed
     )
 
-    vocab = MatchVocab.build(fit_matches)
-    form_index = PlayerFormIndex.build(fit_matches)
+    if args.checkpoint.exists():
+        ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+        vocab = MatchVocab.from_dict(ckpt["vocab"])
+        form_index = (
+            PlayerFormIndex.from_dict(ckpt["form_index"])
+            if "form_index" in ckpt
+            else PlayerFormIndex.build(fit_matches)
+        )
+    else:
+        vocab = MatchVocab.build(fit_matches)
+        form_index = PlayerFormIndex.build(fit_matches)
 
     fit_ds = InningsChaseDataset(fit_matches, vocab, form_index=form_index)
     val_ds = InningsChaseDataset(val_matches, vocab, form_index=form_index)
@@ -126,7 +178,6 @@ def main() -> None:
     df_va = to_df(x_va)
     df_te = to_df(x_te)
 
-    # 1. LightGBM Chase Win Predictor
     tr_w_mask = y_win_tr >= 0
     va_w_mask = y_win_va >= 0
     te_w_mask = y_win_te >= 0
@@ -150,20 +201,13 @@ def main() -> None:
         callbacks=[lgb.early_stopping(stopping_rounds=30, verbose=False)],
     )
 
-    raw_win_pred = np.clip(win_model.predict(df_te.iloc[te_w_mask]), 0.0, 1.0)
-    clamped_win_pred = np.where(
-        term_w_te[te_w_mask], 1.0, np.where(term_l_te[te_w_mask], 0.0, raw_win_pred)
+    raw_lgb_win = np.clip(win_model.predict(df_te.iloc[te_w_mask]), 0.0, 1.0)
+    lgb_win = np.where(
+        term_w_te[te_w_mask], 1.0, np.where(term_l_te[te_w_mask], 0.0, raw_lgb_win)
     )
     y_win_true = y_win_te[te_w_mask]
     fin_mask = fin_te[te_w_mask]
 
-    win_mse_raw = float(np.mean((raw_win_pred - y_win_true) ** 2))
-    win_mse_clamped = float(np.mean((clamped_win_pred - y_win_true) ** 2))
-    win_acc = float(np.mean((clamped_win_pred >= 0.5) == (y_win_true >= 0.5)))
-    fin_mse = float(np.mean((clamped_win_pred[fin_mask] - y_win_true[fin_mask]) ** 2))
-    fin_acc = float(np.mean((clamped_win_pred[fin_mask] >= 0.5) == (y_win_true[fin_mask] >= 0.5)))
-
-    # 2. LightGBM 7-Class Next-Ball Predictor
     tr_o_mask = y_out_tr != -100
     va_o_mask = y_out_va != -100
     te_o_mask = y_out_te != -100
@@ -188,15 +232,29 @@ def main() -> None:
         eval_set=[(df_va.iloc[va_o_mask], y_out_va[va_o_mask])],
         callbacks=[lgb.early_stopping(stopping_rounds=30, verbose=False)],
     )
+    lgb_out = out_model.predict_proba(df_te.iloc[te_o_mask])
 
-    out_probs = out_model.predict_proba(df_te.iloc[te_o_mask])
-    out_ce = float(log_loss(y_out_te[te_o_mask], out_probs, labels=list(range(7))))
-    out_acc = float(np.mean(np.argmax(out_probs, axis=1) == y_out_te[te_o_mask]))
+    def report(name: str, w_pred: np.ndarray, o_probs: np.ndarray) -> None:
+        w_mse = float(np.mean((w_pred - y_win_true) ** 2))
+        w_acc = float(np.mean((w_pred >= 0.5) == (y_win_true >= 0.5)))
+        f_mse = float(np.mean((w_pred[fin_mask] - y_win_true[fin_mask]) ** 2))
+        f_acc = float(np.mean((w_pred[fin_mask] >= 0.5) == (y_win_true[fin_mask] >= 0.5)))
+        o_ce = float(log_loss(y_out_te[te_o_mask], o_probs, labels=list(range(7))))
+        o_acc = float(np.mean(np.argmax(o_probs, axis=1) == y_out_te[te_o_mask]))
+        print(
+            f"{name:<22} | Win MSE={w_mse:.4f} Acc={w_acc:.3f} FinalAcc={f_acc:.3f} (MSE={f_mse:.4f}) | "
+            f"7-Cls CE={o_ce:.4f} Acc={o_acc:.3f}"
+        )
 
-    print(f"LightGBM Benchmark on Test Suite ({len(test_ds)} chase matches)")
-    print(f"  2nd-Inn Win: MSE={win_mse_clamped:.4f} (raw={win_mse_raw:.4f}) | Acc={win_acc:.3f}")
-    print(f"  Final-ball Win: MSE={fin_mse:.4f} | Acc={fin_acc:.3f}")
-    print(f"  Next-Ball 7-class: CE={out_ce:.4f} | Acc={out_acc:.3f}")
+    print(f"Benchmark on Held-Out Test Suite ({len(test_ds)} chase matches)")
+    report("LightGBM", lgb_win, lgb_out)
+
+    if args.checkpoint.exists():
+        tf_win_all, tf_out_all = _collect_transformer_preds(args.checkpoint, test_ds)
+        tf_win = tf_win_all[te_w_mask]
+        tf_out = tf_out_all[te_o_mask]
+        report("Transformer", tf_win, tf_out)
+        report("50/50 Ensemble", 0.5 * tf_win + 0.5 * lgb_win, 0.5 * tf_out + 0.5 * lgb_out)
 
 
 if __name__ == "__main__":

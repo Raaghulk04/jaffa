@@ -1,10 +1,11 @@
-"""Full-match live win-probability trace and realistic Monte Carlo chase simulator."""
+"""Full-match live win-probability trace and batched Ball-1 to Chase simulator."""
 
 from __future__ import annotations
 
 import argparse
 import math
-from collections import defaultdict
+import time
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +13,12 @@ import torch
 
 from dataset import (
     EXTRA_TYPE_TO_ID,
+    NUM_CHASE_STATE_FEATURES,
+    NUM_CONTINUOUS_FEATURES,
     NUM_NEXT_CONTINUOUS_FEATURES,
+    PRIOR_INN1_POST_IMPACT,
+    PRIOR_INN1_PRE_IMPACT,
+    SEQ_LONG_KEYS,
     WICKET_KIND_TO_ID,
     MatchVocab,
     compute_chase_state_vector,
@@ -89,12 +95,39 @@ def _collect_scoreboard(inn: dict[str, Any]) -> list[tuple[int, int, int, int]]:
     return scoreboard
 
 
+def _build_next_query_batch(
+    seq_tensors: dict[str, torch.Tensor],
+    pre_ball_cont: list[list[float]],
+    device: torch.device,
+) -> dict[str, torch.Tensor]:
+    return {
+        "batter_ids": torch.cat([seq_tensors["batter_ids"][1:], torch.zeros(1, dtype=torch.long)])
+        .unsqueeze(0)
+        .to(device),
+        "non_striker_ids": torch.cat(
+            [seq_tensors["non_striker_ids"][1:], torch.zeros(1, dtype=torch.long)]
+        )
+        .unsqueeze(0)
+        .to(device),
+        "bowler_ids": torch.cat([seq_tensors["bowler_ids"][1:], torch.zeros(1, dtype=torch.long)])
+        .unsqueeze(0)
+        .to(device),
+        "cont_features": torch.tensor(
+            pre_ball_cont[1:] + [[0.0] * NUM_NEXT_CONTINUOUS_FEATURES],
+            dtype=torch.float32,
+        )
+        .unsqueeze(0)
+        .to(device),
+    }
+
+
 def _build_single_match_tensors(
     match: dict[str, Any],
     vocab: MatchVocab,
     form_index: PlayerFormIndex | None,
     device: torch.device,
 ) -> tuple[
+    dict[str, torch.Tensor],
     dict[str, torch.Tensor],
     dict[str, torch.Tensor],
     dict[str, torch.Tensor],
@@ -105,7 +138,7 @@ def _build_single_match_tensors(
     """Encode 1st and 2nd innings and collect per-ball scoreboard tuples."""
     inns = [i for i in match["innings"] if not i.get("super_over", False)]
     match_id = match.get("match_id", "")
-    enc_seq, _, _, inn1_final = encode_innings_sequence(
+    enc_seq, _, enc_pre_ball, inn1_final = encode_innings_sequence(
         inns[0], 0, match["info"], vocab, match_id=match_id, form_index=form_index
     )
     dec_seq, _, dec_pre_ball, _ = encode_innings_sequence(
@@ -119,33 +152,14 @@ def _build_single_match_tensors(
     enc_b["attention_mask"] = torch.ones(
         (1, enc_seq["batter_ids"].shape[0]), dtype=torch.bool, device=device
     )
-
     dec_b = {k: v.unsqueeze(0).to(device) for k, v in dec_seq.items()}
     dec_b["attention_mask"] = torch.ones(
         (1, dec_seq["batter_ids"].shape[0]), dtype=torch.bool, device=device
     )
 
-    next_query = {
-        "batter_ids": torch.cat([dec_seq["batter_ids"][1:], torch.zeros(1, dtype=torch.long)])
-        .unsqueeze(0)
-        .to(device),
-        "non_striker_ids": torch.cat(
-            [dec_seq["non_striker_ids"][1:], torch.zeros(1, dtype=torch.long)]
-        )
-        .unsqueeze(0)
-        .to(device),
-        "bowler_ids": torch.cat([dec_seq["bowler_ids"][1:], torch.zeros(1, dtype=torch.long)])
-        .unsqueeze(0)
-        .to(device),
-        "cont_features": torch.tensor(
-            dec_pre_ball[1:] + [[0.0] * NUM_NEXT_CONTINUOUS_FEATURES],
-            dtype=torch.float32,
-        )
-        .unsqueeze(0)
-        .to(device),
-    }
-
-    return enc_b, dec_b, next_query, sb1, sb2, inn1_final
+    enc_nq = _build_next_query_batch(enc_seq, enc_pre_ball, device)
+    dec_nq = _build_next_query_batch(dec_seq, dec_pre_ball, device)
+    return enc_b, dec_b, enc_nq, dec_nq, sb1, sb2, inn1_final
 
 
 def run_trace(
@@ -162,10 +176,15 @@ def run_trace(
     target_balls = overs_to_balls(inns[1].get("target", {}).get("overs", 20))
     actual_chase_win = resolve_team_win_label(match, inns[1]["team"])
 
-    enc_b, dec_b, next_query, sb1, sb2, inn1_final = _build_single_match_tensors(
+    enc_b, dec_b, enc_nq, dec_nq, sb1, sb2, inn1_final = _build_single_match_tensors(
         match, vocab, form_index, device
     )
-    batch = {"enc": enc_b, "dec": dec_b, "next_query": next_query}
+    batch = {
+        "enc": enc_b,
+        "dec": dec_b,
+        "enc_next_query": enc_nq,
+        "next_query": dec_nq,
+    }
 
     with torch.no_grad():
         out = model(batch)
@@ -178,7 +197,10 @@ def run_trace(
         "winner", info.get("outcome", {}).get("result", "unknown")
     )
     print(f"Match {match['match_id']} ({info['date']}) | {info['venue']}")
-    print(f"1st Inn: {inns[0]['team']} (Actual Total: {inn1_final}) | Chase: {inns[1]['team']} (Target: {target_runs} in {target_balls} balls)")
+    print(
+        f"1st Inn: {inns[0]['team']} (Actual Total: {inn1_final}) | "
+        f"Chase: {inns[1]['team']} (Target: {target_runs} in {target_balls} balls)"
+    )
     print(f"Actual Winner: {winner} (chasing_win={actual_chase_win})")
 
     print("\n--- 1st Innings Projection & Win Probability ---")
@@ -196,7 +218,9 @@ def run_trace(
         )
 
     print("\n--- 2nd Innings Chase Win Probability & Next-Ball Forecast ---")
-    print(f"{'Over':>4} | {'Score':>7} | {'Need':>10} | {'ReqRR':>5} | {'WinProb':>7} | Next-Ball Probs (0 / 1 / 4 / 6+ / W)")
+    print(
+        f"{'Over':>4} | {'Score':>7} | {'Need':>10} | {'ReqRR':>5} | {'WinProb':>7} | Next-Ball Probs (0 / 1 / 4 / 6+ / W)"
+    )
     print("-" * 92)
     seen2: dict[int, int] = {}
     for idx, (over_num, _, _, _) in enumerate(sb2):
@@ -225,7 +249,7 @@ def _select_phase_bowler(
     match_date: str,
     match_id: str,
 ) -> str:
-    """Pick an eligible bowler (respecting 4-over quota and no consecutive overs) weighted by phase."""
+    """Pick an eligible bowler (4-over quota + no consecutive overs) weighted by phase."""
     phase_idx = 0 if over_num < 6 else (1 if over_num < 15 else 2)
     eligible = [
         b
@@ -241,10 +265,412 @@ def _select_phase_bowler(
             phase_score = prof[phase_idx]
         else:
             phase_score = 0.33
-        # Slight preference for bowlers with remaining quota so overs distribute realistically
         return (phase_score, -bowler_balls_used[b])
 
     return max(eligible, key=score_bowler)
+
+
+def _empty_seq_batch(device: torch.device) -> dict[str, torch.Tensor]:
+    out: dict[str, torch.Tensor] = {
+        k: torch.zeros((1, 0), dtype=torch.long, device=device) for k in SEQ_LONG_KEYS
+    }
+    out["cont_features"] = torch.zeros(
+        (1, 0, NUM_CONTINUOUS_FEATURES), dtype=torch.float32, device=device
+    )
+    out["chase_state"] = torch.zeros(
+        (1, 0, NUM_CHASE_STATE_FEATURES), dtype=torch.float32, device=device
+    )
+    out["attention_mask"] = torch.zeros((1, 0), dtype=torch.bool, device=device)
+    return out
+
+
+def _prepare_innings_prefix(
+    inn: dict[str, Any],
+    seq_b: dict[str, torch.Tensor],
+    sb: list[tuple[int, int, int, int]],
+    batting_xi: list[str],
+    defending_xi: list[str],
+    from_over: int,
+    form_index: PlayerFormIndex | None,
+    match_date: str,
+    match_id: str,
+    post_impact: bool,
+    device: torch.device,
+) -> dict[str, Any]:
+    """Extract prefix tensors and exact cricket state at the end of `from_over`."""
+    prefix_len = 0
+    if from_over > 0:
+        for idx, (ov_num, _, _, _) in enumerate(sb):
+            if ov_num < from_over:
+                prefix_len = idx + 1
+
+    observed_bowlers: list[str] = []
+    for ov in inn.get("overs", []):
+        for d in ov.get("deliveries", []):
+            if d["bowler"] not in observed_bowlers:
+                observed_bowlers.append(d["bowler"])
+    if len(observed_bowlers) < 5:
+        for p in defending_xi:
+            if p not in observed_bowlers:
+                if (
+                    form_index is None
+                    or form_index.get_player_summary(p, match_date, match_id)[4] > 0.1
+                ):
+                    observed_bowlers.append(p)
+    if not observed_bowlers:
+        observed_bowlers = defending_xi[:5] or ["Unknown"]
+
+    prefix_batters_seen: set[str] = set()
+    bowler_balls: dict[str, int] = defaultdict(int)
+    striker_name = batting_xi[0] if batting_xi else "Unknown"
+    non_striker_name = batting_xi[1] if len(batting_xi) > 1 else striker_name
+    last_bowler: str | None = None
+    impact_used = False
+    recent_runs: deque[int] = deque(maxlen=12)
+    recent_wkts: deque[int] = deque(maxlen=12)
+
+    if prefix_len > 0:
+        seen_count = 0
+        for ov in inn.get("overs", []):
+            for d in ov.get("deliveries", []):
+                if seen_count >= prefix_len:
+                    break
+                prefix_batters_seen.add(d["batter"])
+                prefix_batters_seen.add(d["non_striker"])
+                striker_name = d["batter"]
+                non_striker_name = d["non_striker"]
+                last_bowler = d["bowler"]
+                ext = d.get("extras", {})
+                if "wides" not in ext and "noballs" not in ext:
+                    bowler_balls[last_bowler] += 1
+                recent_runs.append(int(d.get("runs", {}).get("total", 0)))
+                recent_wkts.append(1 if d.get("wickets") else 0)
+                for r in d.get("replacements", {}).get("match", []):
+                    if r.get("reason") == "impact_player" and r.get("team") == inn["team"]:
+                        impact_used = True
+                seen_count += 1
+            if seen_count >= prefix_len:
+                break
+
+        cur_seq = {k: v[:, :prefix_len].clone() for k, v in seq_b.items()}
+        init_over, init_score, init_wkts, init_legal_balls = sb[prefix_len - 1]
+        current_over_bowler = None if init_legal_balls % 6 == 0 else last_bowler
+    else:
+        prefix_batters_seen.update([striker_name, non_striker_name])
+        cur_seq = _empty_seq_batch(device)
+        init_over, init_score, init_wkts, init_legal_balls = 0, 0, 0, 0
+        current_over_bowler = None
+
+    remaining_batters = [p for p in batting_xi if p not in prefix_batters_seen]
+    impact_sub_candidate: str | None = None
+    if post_impact and not impact_used and len(batting_xi) > 11 and remaining_batters:
+        impact_sub_candidate = remaining_batters.pop(-1)
+
+    return {
+        "cur_seq": cur_seq,
+        "prefix_len": prefix_len,
+        "init_over": init_over,
+        "score": init_score,
+        "wkts": init_wkts,
+        "legal_balls": init_legal_balls,
+        "striker": striker_name,
+        "non_striker": non_striker_name,
+        "batter_queue": remaining_batters,
+        "bowler_balls": bowler_balls,
+        "observed_bowlers": observed_bowlers,
+        "prev_bowler": last_bowler,
+        "current_over_bowler": current_over_bowler,
+        "impact_candidate": impact_sub_candidate,
+        "recent_runs": recent_runs,
+        "recent_wkts": recent_wkts,
+    }
+
+
+def _rollout_innings_batched(
+    model: InningsEncoderDecoder,
+    vocab: MatchVocab,
+    form_index: PlayerFormIndex | None,
+    state: dict[str, Any],
+    num_sims: int,
+    innings_idx: int,
+    bat_team_id: int,
+    bowl_team_id: int,
+    venue_id: int,
+    venue_par_norm: float,
+    toss_bat_first: float,
+    post_impact_flag: float,
+    powerplays: list[dict[str, Any]],
+    target_runs_list: list[int],
+    target_balls: int,
+    max_balls_per_bowler: int,
+    match_date: str,
+    match_id: str,
+    rng: torch.Generator,
+    device: torch.device,
+    memory: torch.Tensor | None = None,
+    enc_mask: torch.Tensor | None = None,
+) -> tuple[list[int], list[int], dict[str, torch.Tensor]]:
+    """Autoregressively simulate `num_sims` innings in parallel as one tensor batch."""
+    cur_seq = {
+        k: v.expand(num_sims, *([-1] * (v.ndim - 1))).clone()
+        for k, v in state["cur_seq"].items()
+    }
+    scores = [int(state["score"])] * num_sims
+    wkts = [int(state["wkts"])] * num_sims
+    legal_balls = [int(state["legal_balls"])] * num_sims
+    strikers = [state["striker"]] * num_sims
+    non_strikers = [state["non_striker"]] * num_sims
+    batter_queues = [list(state["batter_queue"]) for _ in range(num_sims)]
+    bowler_balls_list = [defaultdict(int, state["bowler_balls"]) for _ in range(num_sims)]
+    observed_bowlers = state["observed_bowlers"]
+    prev_bowlers: list[str | None] = [state["prev_bowler"]] * num_sims
+    cur_over_bowlers: list[str | None] = [state["current_over_bowler"]] * num_sims
+    impact_avail: list[str | None] = [state["impact_candidate"]] * num_sims
+    recent_runs_list = [deque(state["recent_runs"], maxlen=12) for _ in range(num_sims)]
+    recent_wkts_list = [deque(state["recent_wkts"], maxlen=12) for _ in range(num_sims)]
+    extras_counts = [0] * num_sims
+
+    active = [
+        (target_runs_list[i] <= 0 or scores[i] < target_runs_list[i])
+        and wkts[i] < 10
+        and legal_balls[i] < target_balls
+        for i in range(num_sims)
+    ]
+
+    max_len = model.cfg.max_seq_len
+    dv = PlayerFormIndex.default_player_vector()
+    default_pair = dv[:4] + dv[4:8] + PlayerFormIndex.default_h2h_vector()
+    outcome_head = model.enc_outcome_head if innings_idx == 0 else model.outcome_head
+
+    # Pre-cache static lookup tables for fast per-step construction
+    player_pair_cache: dict[tuple[str, str], list[float]] = {}
+
+    def get_pair(bat: str, bowl: str) -> list[float]:
+        if form_index is None:
+            return default_pair
+        key = (bat, bowl)
+        val = player_pair_cache.get(key)
+        if val is None:
+            val = form_index.get_pair_form(bat, bowl, match_date, match_id)
+            player_pair_cache[key] = val
+        return val
+
+    while any(active) and cur_seq["batter_ids"].shape[1] < max_len:
+        if cur_seq["batter_ids"].shape[1] == 0:
+            last_h = torch.zeros((num_sims, 1, model.cfg.d_model), device=device)
+        elif innings_idx == 0:
+            enc_out = model.encoder(cur_seq)
+            last_h = enc_out["sequence_output"][:, -1:, :]
+        else:
+            dec_out = model.decoder(cur_seq, memory=memory, enc_attention_mask=enc_mask)
+            last_h = dec_out["sequence_output"][:, -1:, :]
+
+        nq_bat: list[int] = []
+        nq_ns: list[int] = []
+        nq_bowl: list[int] = []
+        nq_cont: list[list[float]] = []
+
+        step_overs: list[int] = [0] * num_sims
+        step_ball_in_ov: list[int] = [1] * num_sims
+        step_pp: list[float] = [0.0] * num_sims
+        step_bowlers: list[str] = ["Unknown"] * num_sims
+        step_pairs: list[list[float]] = [default_pair] * num_sims
+
+        for i in range(num_sims):
+            if not active[i]:
+                nq_bat.append(0)
+                nq_ns.append(0)
+                nq_bowl.append(0)
+                nq_cont.append([0.0] * NUM_NEXT_CONTINUOUS_FEATURES)
+                continue
+
+            next_ov = legal_balls[i] // 6
+            b_idx = legal_balls[i] % 6
+            next_b_in_ov = b_idx + 1
+            if b_idx == 0 or cur_over_bowlers[i] is None:
+                cur_over_bowlers[i] = _select_phase_bowler(
+                    over_num=next_ov,
+                    prev_bowler=prev_bowlers[i],
+                    candidate_bowlers=observed_bowlers,
+                    bowler_balls_used=bowler_balls_list[i],
+                    max_balls_per_bowler=max_balls_per_bowler,
+                    form_index=form_index,
+                    match_date=match_date,
+                    match_id=match_id,
+                )
+                prev_bowlers[i] = cur_over_bowlers[i]
+
+            bowler_name = cur_over_bowlers[i] or "Unknown"
+            pp_flag = 1.0 if is_in_powerplay(next_ov, next_b_in_ov, powerplays) else 0.0
+            pair_form = get_pair(strikers[i], bowler_name)
+
+            step_overs[i] = next_ov
+            step_ball_in_ov[i] = next_b_in_ov
+            step_pp[i] = pp_flag
+            step_bowlers[i] = bowler_name
+            step_pairs[i] = pair_form
+
+            nq_bat.append(vocab.encode_player(strikers[i]))
+            nq_ns.append(vocab.encode_player(non_strikers[i]))
+            nq_bowl.append(vocab.encode_player(bowler_name))
+            nq_cont.append([next_ov / 20.0, next_b_in_ov / 6.0, pp_flag] + pair_form)
+
+        nq = {
+            "batter_ids": torch.tensor(nq_bat, dtype=torch.long, device=device).unsqueeze(1),
+            "non_striker_ids": torch.tensor(nq_ns, dtype=torch.long, device=device).unsqueeze(1),
+            "bowler_ids": torch.tensor(nq_bowl, dtype=torch.long, device=device).unsqueeze(1),
+            "cont_features": torch.tensor(nq_cont, dtype=torch.float32, device=device).unsqueeze(1),
+        }
+        nq_vec = model._encode_next_query(nq)
+        logits = outcome_head(torch.cat([last_h, nq_vec], dim=-1)).squeeze(1)
+        probs = torch.softmax(logits, dim=-1)
+
+        cls_ids = torch.multinomial(probs, num_samples=1, generator=rng).squeeze(1).tolist()
+        u_extras = torch.rand(num_sims, generator=rng, device=device).tolist()
+
+        append_long_rows: dict[str, list[int]] = {k: [] for k in SEQ_LONG_KEYS}
+        append_cont_rows: list[list[float]] = []
+        append_chase_rows: list[list[float]] = []
+        append_mask_rows: list[bool] = []
+
+        for i in range(num_sims):
+            if not active[i]:
+                for k in SEQ_LONG_KEYS:
+                    append_long_rows[k].append(0)
+                append_cont_rows.append([0.0] * NUM_CONTINUOUS_FEATURES)
+                append_chase_rows.append([0.0] * NUM_CHASE_STATE_FEATURES)
+                append_mask_rows.append(False)
+                continue
+
+            batter_this_ball = strikers[i]
+            non_striker_this_ball = non_strikers[i]
+            bowler_name = step_bowlers[i]
+            u_ext = u_extras[i]
+            cls_id = cls_ids[i]
+            is_impact_ball = 0.0
+
+            if u_ext < WIDE_PROB:
+                extra_id = EXTRA_TYPE_TO_ID["wides"]
+                bat_runs = 0
+                ext_runs = 1
+                tot_runs = 1
+                is_wicket = 0.0
+                is_legal = False
+                extras_counts[i] += 1
+            elif u_ext < WIDE_PROB + NOBALL_PROB:
+                extra_id = EXTRA_TYPE_TO_ID["noballs"]
+                bat_runs = OUTCOME_RUNS_MAP[cls_id]
+                ext_runs = 1
+                tot_runs = bat_runs + 1
+                is_wicket = 0.0
+                is_legal = False
+                extras_counts[i] += 1
+            else:
+                extra_id = EXTRA_TYPE_TO_ID["none"]
+                is_wicket = 1.0 if cls_id == 6 else 0.0
+                bat_runs = OUTCOME_RUNS_MAP[cls_id]
+                ext_runs = 0
+                tot_runs = bat_runs
+                is_legal = True
+
+            scores[i] += tot_runs
+            wkts[i] += int(is_wicket)
+            if is_legal:
+                legal_balls[i] += 1
+                bowler_balls_list[i][bowler_name] += 1
+            recent_runs_list[i].append(tot_runs)
+            recent_wkts_list[i].append(int(is_wicket))
+
+            if is_wicket:
+                if wkts[i] >= 5 and impact_avail[i] is not None:
+                    strikers[i] = impact_avail[i] or strikers[i]
+                    impact_avail[i] = None
+                    is_impact_ball = 1.0
+                elif batter_queues[i]:
+                    strikers[i] = batter_queues[i].pop(0)
+            elif bat_runs % 2 == 1:
+                strikers[i], non_strikers[i] = non_strikers[i], strikers[i]
+
+            if is_legal and legal_balls[i] % 6 == 0:
+                strikers[i], non_strikers[i] = non_strikers[i], strikers[i]
+
+            t_runs = target_runs_list[i]
+            balls_rem = max(target_balls - legal_balls[i], 0)
+            runs_need = max(t_runs - scores[i], 0) if t_runs > 0 else 0
+
+            append_long_rows["batter_ids"].append(vocab.encode_player(batter_this_ball))
+            append_long_rows["non_striker_ids"].append(vocab.encode_player(non_striker_this_ball))
+            append_long_rows["bowler_ids"].append(vocab.encode_player(bowler_name))
+            append_long_rows["batting_team_ids"].append(bat_team_id)
+            append_long_rows["bowling_team_ids"].append(bowl_team_id)
+            append_long_rows["venue_ids"].append(venue_id)
+            append_long_rows["innings_ids"].append(innings_idx)
+            append_long_rows["extra_type_ids"].append(extra_id)
+            append_long_rows["wicket_kind_ids"].append(
+                WICKET_KIND_TO_ID["caught"] if is_wicket else WICKET_KIND_TO_ID["none"]
+            )
+
+            append_cont_rows.append(
+                [
+                    step_overs[i] / 20.0,
+                    step_ball_in_ov[i] / 6.0,
+                    bat_runs / 6.0,
+                    ext_runs / 6.0,
+                    tot_runs / 6.0,
+                    is_wicket,
+                    is_impact_ball,
+                    scores[i] / 250.0,
+                    wkts[i] / 10.0,
+                    balls_rem / 120.0,
+                    t_runs / 250.0,
+                    runs_need / 250.0,
+                    step_pp[i],
+                    toss_bat_first,
+                    post_impact_flag,
+                    sum(list(recent_runs_list[i])[-6:]) / 36.0,
+                    sum(list(recent_wkts_list[i])[-6:]) / 3.0,
+                    sum(recent_runs_list[i]) / 72.0,
+                    sum(recent_wkts_list[i]) / 4.0,
+                    venue_par_norm,
+                ]
+                + step_pairs[i]
+            )
+            append_chase_rows.append(
+                compute_chase_state_vector(
+                    scores[i], wkts[i], legal_balls[i], float(t_runs), target_balls
+                )
+            )
+            append_mask_rows.append(True)
+
+            if (t_runs > 0 and scores[i] >= t_runs) or wkts[i] >= 10 or legal_balls[i] >= target_balls:
+                active[i] = False
+
+        for k in SEQ_LONG_KEYS:
+            t_col = torch.tensor(append_long_rows[k], dtype=torch.long, device=device).unsqueeze(1)
+            cur_seq[k] = torch.cat([cur_seq[k], t_col], dim=1)
+        cur_seq["cont_features"] = torch.cat(
+            [
+                cur_seq["cont_features"],
+                torch.tensor(append_cont_rows, dtype=torch.float32, device=device).unsqueeze(1),
+            ],
+            dim=1,
+        )
+        cur_seq["chase_state"] = torch.cat(
+            [
+                cur_seq["chase_state"],
+                torch.tensor(append_chase_rows, dtype=torch.float32, device=device).unsqueeze(1),
+            ],
+            dim=1,
+        )
+        cur_seq["attention_mask"] = torch.cat(
+            [
+                cur_seq["attention_mask"],
+                torch.tensor(append_mask_rows, dtype=torch.bool, device=device).unsqueeze(1),
+            ],
+            dim=1,
+        )
+
+    return scores, extras_counts, cur_seq
 
 
 def run_simulation(
@@ -252,318 +678,145 @@ def run_simulation(
     vocab: MatchVocab,
     form_index: PlayerFormIndex | None,
     match: dict[str, Any],
+    from_innings: int,
     from_over: int,
     num_sims: int,
     seed: int,
     device: torch.device,
-) -> None:
-    """Autoregressively simulate the rest of a chase with bowler limits, phase selection, extras, and impact sub."""
+) -> dict[str, Any]:
+    """Run batched Monte Carlo simulation from Innings 1 (including Ball 1) or Innings 2."""
+    t0 = time.perf_counter()
     rng = torch.Generator(device=device).manual_seed(seed)
     info = match["info"]
     match_id = match.get("match_id", "")
     match_date = info.get("date", "")
+    venue_name = info.get("venue", "unknown")
+    venue_id = vocab.encode_venue(venue_name)
     inns = [i for i in match["innings"] if not i.get("super_over", False)]
-    chasing_team = inns[1]["team"]
-    defending_team = inns[0]["team"]
-    target_info = inns[1].get("target", {})
-    target_runs = int(target_info.get("runs", 0))
-    target_overs = float(target_info.get("overs", 20))
-    target_balls = overs_to_balls(target_overs)
-    max_balls_per_bowler = max(6, math.ceil(target_overs / 5.0) * 6)
-    powerplays = inns[1].get("powerplays", [])
-    post_impact_flag = 1.0 if is_post_impact_rule(info) else 0.0
+    team1 = inns[0]["team"]
+    team2 = inns[1]["team"]
+    team1_id = vocab.encode_team(team1)
+    team2_id = vocab.encode_team(team2)
+
+    post_impact = is_post_impact_rule(info)
+    post_impact_flag = 1.0 if post_impact else 0.0
+    venue_par_norm = (
+        form_index.get_venue_par_norm(venue_name, post_impact, match_date, match_id)
+        if form_index is not None
+        else (PRIOR_INN1_POST_IMPACT if post_impact else PRIOR_INN1_PRE_IMPACT) / 250.0
+    )
 
     toss = info.get("toss", {})
-    toss_bat_first = 1.0 if (
-        (chasing_team == toss.get("winner") and toss.get("decision") == "bat")
-        or (chasing_team != toss.get("winner") and toss.get("decision") == "field")
+    toss_bat_1 = 1.0 if (
+        (team1 == toss.get("winner") and toss.get("decision") == "bat")
+        or (team1 != toss.get("winner") and toss.get("decision") == "field")
     ) else 0.0
+    toss_bat_2 = 1.0 - toss_bat_1
 
-    enc_b, dec_b, _, _, sb2, _ = _build_single_match_tensors(
+    enc_b, dec_b, _, _, sb1, sb2, actual_inn1 = _build_single_match_tensors(
         match, vocab, form_index, device
     )
 
-    # Roster & observed actors in the 2nd innings
-    chasing_xi_names = list(info.get("players", {}).get(chasing_team, []))
-    defending_xi_names = list(info.get("players", {}).get(defending_team, []))
+    xi1 = list(info.get("players", {}).get(team1, []))
+    xi2 = list(info.get("players", {}).get(team2, []))
+    pp1 = inns[0].get("powerplays", [{"from": 0.1, "to": 5.6, "type": "mandatory"}])
+    pp2 = inns[1].get("powerplays", [{"from": 0.1, "to": 5.6, "type": "mandatory"}])
 
-    prefix_len = 0
-    for idx, (ov_num, _, _, _) in enumerate(sb2):
-        if ov_num < from_over:
-            prefix_len = idx + 1
-    prefix_len = max(prefix_len, 1)
-
-    # Track real ball-by-ball names up to prefix_len
-    prefix_batters_seen: set[str] = set()
-    init_bowler_balls: dict[str, int] = defaultdict(int)
-    observed_bowlers: list[str] = []
-    init_striker_name = ""
-    init_non_striker_name = ""
-    init_last_bowler: str | None = None
-    impact_used_already = False
-
-    seen_count = 0
-    for ov in inns[1]["overs"]:
-        for d in ov["deliveries"]:
-            if seen_count >= prefix_len:
-                break
-            prefix_batters_seen.add(d["batter"])
-            prefix_batters_seen.add(d["non_striker"])
-            init_striker_name = d["batter"]
-            init_non_striker_name = d["non_striker"]
-            b_name = d["bowler"]
-            init_last_bowler = b_name
-            if b_name not in observed_bowlers:
-                observed_bowlers.append(b_name)
-            ext = d.get("extras", {})
-            if "wides" not in ext and "noballs" not in ext:
-                init_bowler_balls[b_name] += 1
-            for r in d.get("replacements", {}).get("match", []):
-                if r.get("reason") == "impact_player" and r.get("team") == chasing_team:
-                    impact_used_already = True
-            seen_count += 1
-        if seen_count >= prefix_len:
-            break
-
-    # Supplement candidate bowlers from later overs or bowling-experienced XI members
-    for ov in inns[1]["overs"]:
-        for d in ov["deliveries"]:
-            if d["bowler"] not in observed_bowlers:
-                observed_bowlers.append(d["bowler"])
-    if len(observed_bowlers) < 5:
-        for p in defending_xi_names:
-            if p not in observed_bowlers:
-                if form_index is None or form_index.get_player_summary(p, match_date, match_id)[4] > 0.1:
-                    observed_bowlers.append(p)
-    if not observed_bowlers:
-        observed_bowlers = defending_xi_names[:5] or ["Unknown"]
-
-    remaining_batters_base = [p for p in chasing_xi_names if p not in prefix_batters_seen]
-    # Reserve the 12th player as an Impact Player sub if post-2023 and unused so far
-    impact_sub_candidate: str | None = None
-    if post_impact_flag > 0.5 and not impact_used_already and len(chasing_xi_names) > 11:
-        impact_sub_candidate = remaining_batters_base.pop(-1) if remaining_batters_base else None
+    target_info = inns[1].get("target", {})
+    actual_target_runs = int(target_info.get("runs", actual_inn1 + 1))
+    target_overs = float(target_info.get("overs", 20))
+    target_balls = overs_to_balls(target_overs)
+    max_balls_per_bowler = max(6, math.ceil(target_overs / 5.0) * 6)
 
     with torch.no_grad():
-        enc_out = model.encoder(enc_b)
-        memory = enc_out["sequence_output"]
-        enc_mask = enc_b["attention_mask"]
+        if from_innings == 1:
+            state1 = _prepare_innings_prefix(
+                inns[0], enc_b, sb1, xi1, xi2, from_over,
+                form_index, match_date, match_id, post_impact, device
+            )
+            state2_empty = _prepare_innings_prefix(
+                inns[1], dec_b, sb2, xi2, xi1, 0,
+                form_index, match_date, match_id, post_impact, device
+            )
+            inn1_scores, ext1_list, sim_enc = _rollout_innings_batched(
+                model, vocab, form_index, state1, num_sims, 0, team1_id, team2_id,
+                venue_id, venue_par_norm, toss_bat_1, post_impact_flag,
+                pp1, [0] * num_sims, 120, 24, match_date, match_id, rng, device
+            )
+            sim_targets = [s + 1 for s in inn1_scores]
+            enc_out = model.encoder(sim_enc)
+            inn2_scores, ext2_list, _ = _rollout_innings_batched(
+                model, vocab, form_index, state2_empty, num_sims, 1, team2_id, team1_id,
+                venue_id, venue_par_norm, toss_bat_2, post_impact_flag,
+                pp2, sim_targets, target_balls, max_balls_per_bowler,
+                match_date, match_id, rng, device,
+                memory=enc_out["sequence_output"],
+                enc_mask=sim_enc["attention_mask"],
+            )
+            wins_team2 = sum(1 for s2, tgt in zip(inn2_scores, sim_targets) if s2 >= tgt)
+            extras_total = sum(ext1_list) + sum(ext2_list)
+            desc = (
+                f"Full-match batched simulation from Innings 1 over {from_over} "
+                f"({state1['score']}/{state1['wkts']} in {state1['legal_balls']} balls)"
+            )
+        else:
+            state2 = _prepare_innings_prefix(
+                inns[1], dec_b, sb2, xi2, xi1, from_over,
+                form_index, match_date, match_id, post_impact, device
+            )
+            enc_out = model.encoder(enc_b)
+            memory = enc_out["sequence_output"].expand(num_sims, -1, -1)
+            enc_mask = enc_b["attention_mask"].expand(num_sims, -1)
+            inn1_scores = [actual_inn1] * num_sims
+            inn2_scores, ext2_list, _ = _rollout_innings_batched(
+                model, vocab, form_index, state2, num_sims, 1, team2_id, team1_id,
+                venue_id, venue_par_norm, toss_bat_2, post_impact_flag,
+                pp2, [actual_target_runs] * num_sims, target_balls, max_balls_per_bowler,
+                match_date, match_id, rng, device,
+                memory=memory,
+                enc_mask=enc_mask,
+            )
+            wins_team2 = sum(1 for s2 in inn2_scores if s2 >= actual_target_runs)
+            extras_total = sum(ext2_list)
+            desc = (
+                f"Chase batched simulation from Innings 2 over {from_over} "
+                f"({state2['score']}/{state2['wkts']} in {state2['legal_balls']} balls, Target {actual_target_runs})"
+            )
 
-        init_dec = {k: v[:, :prefix_len] for k, v in dec_b.items()}
-        init_dec_out = model.decoder(init_dec, memory=memory, enc_attention_mask=enc_mask)
-        init_win_in = torch.cat(
-            [init_dec_out["sequence_output"][:, -1, :], init_dec["chase_state"][:, -1, :]],
-            dim=-1,
-        )
-        init_win_prob = float(torch.sigmoid(model.win_head(init_win_in)).item())
-
-    init_over, init_score, init_wkts, init_legal_balls = sb2[prefix_len - 1]
-    default_pair = (
-        PlayerFormIndex.default_player_vector()[:4]
-        + PlayerFormIndex.default_player_vector()[4:8]
-    )
-
-    wins = 0
-    final_scores: list[int] = []
-    sim_extras_total = 0
-
-    with torch.no_grad():
-        for _ in range(num_sims):
-            cur_dec = {k: v[:, :prefix_len].clone() for k, v in dec_b.items()}
-            score = init_score
-            wkts = init_wkts
-            legal_balls = init_legal_balls
-            striker_name = init_striker_name
-            non_striker_name = init_non_striker_name
-            batter_queue = list(remaining_batters_base)
-            bowler_balls = defaultdict(int, init_bowler_balls)
-            prev_bowler = init_last_bowler
-            current_over_bowler = init_last_bowler
-            impact_available = impact_sub_candidate
-            max_len = model.cfg.max_seq_len
-
-            while (
-                score < target_runs
-                and wkts < 10
-                and legal_balls < target_balls
-                and cur_dec["batter_ids"].shape[1] < max_len
-            ):
-                next_over = legal_balls // 6
-                ball_in_over_idx = legal_balls % 6
-                next_ball_in_over = ball_in_over_idx + 1
-
-                if ball_in_over_idx == 0 or current_over_bowler is None:
-                    current_over_bowler = _select_phase_bowler(
-                        over_num=next_over,
-                        prev_bowler=prev_bowler,
-                        candidate_bowlers=observed_bowlers,
-                        bowler_balls_used=bowler_balls,
-                        max_balls_per_bowler=max_balls_per_bowler,
-                        form_index=form_index,
-                        match_date=match_date,
-                        match_id=match_id,
-                    )
-                    prev_bowler = current_over_bowler
-
-                bowler_name = current_over_bowler
-                pp_flag = 1.0 if is_in_powerplay(next_over, next_ball_in_over, powerplays) else 0.0
-
-                pair_form = (
-                    form_index.get_pair_form(striker_name, bowler_name, match_date, match_id)
-                    if form_index is not None
-                    else default_pair
-                )
-
-                dec_out = model.decoder(cur_dec, memory=memory, enc_attention_mask=enc_mask)
-                last_h = dec_out["sequence_output"][:, -1:, :]
-                nq = {
-                    "batter_ids": torch.tensor(
-                        [[vocab.encode_player(striker_name)]], dtype=torch.long, device=device
-                    ),
-                    "non_striker_ids": torch.tensor(
-                        [[vocab.encode_player(non_striker_name)]], dtype=torch.long, device=device
-                    ),
-                    "bowler_ids": torch.tensor(
-                        [[vocab.encode_player(bowler_name)]], dtype=torch.long, device=device
-                    ),
-                    "cont_features": torch.tensor(
-                        [[[next_over / 20.0, next_ball_in_over / 6.0, pp_flag] + pair_form]],
-                        dtype=torch.float32,
-                        device=device,
-                    ),
-                }
-                nq_vec = model._encode_next_query(nq)
-                logits = model.outcome_head(torch.cat([last_h, nq_vec], dim=-1)).squeeze(1)
-                probs = torch.softmax(logits, dim=-1)
-
-                # Sample realistic wide/noball extras alongside model outcome distribution
-                u_extra = float(torch.rand(1, generator=rng, device=device).item())
-                batter_this_ball = striker_name
-                non_striker_this_ball = non_striker_name
-                is_impact_ball = 0.0
-
-                if u_extra < WIDE_PROB:
-                    extra_id = EXTRA_TYPE_TO_ID["wides"]
-                    bat_runs = 0
-                    ext_runs = 1
-                    tot_runs = 1
-                    is_wicket = 0.0
-                    is_legal = False
-                    sim_extras_total += 1
-                elif u_extra < WIDE_PROB + NOBALL_PROB:
-                    extra_id = EXTRA_TYPE_TO_ID["noballs"]
-                    cls_id = int(torch.multinomial(probs, num_samples=1, generator=rng).item())
-                    bat_runs = OUTCOME_RUNS_MAP[cls_id]
-                    ext_runs = 1
-                    tot_runs = bat_runs + 1
-                    is_wicket = 0.0
-                    is_legal = False
-                    sim_extras_total += 1
-                else:
-                    extra_id = EXTRA_TYPE_TO_ID["none"]
-                    cls_id = int(torch.multinomial(probs, num_samples=1, generator=rng).item())
-                    is_wicket = 1.0 if cls_id == 6 else 0.0
-                    bat_runs = OUTCOME_RUNS_MAP[cls_id]
-                    ext_runs = 0
-                    tot_runs = bat_runs
-                    is_legal = True
-
-                score += tot_runs
-                wkts += int(is_wicket)
-                if is_legal:
-                    legal_balls += 1
-                    bowler_balls[bowler_name] += 1
-
-                if is_wicket:
-                    if wkts >= 5 and impact_available is not None:
-                        striker_name = impact_available
-                        impact_available = None
-                        is_impact_ball = 1.0
-                    elif batter_queue:
-                        striker_name = batter_queue.pop(0)
-                elif bat_runs % 2 == 1:
-                    striker_name, non_striker_name = non_striker_name, striker_name
-
-                if is_legal and legal_balls % 6 == 0:
-                    striker_name, non_striker_name = non_striker_name, striker_name
-
-                balls_rem = max(target_balls - legal_balls, 0)
-                runs_need = max(target_runs - score, 0)
-                new_cont = torch.tensor(
-                    [[[
-                        next_over / 20.0,
-                        next_ball_in_over / 6.0,
-                        bat_runs / 6.0,
-                        ext_runs / 6.0,
-                        tot_runs / 6.0,
-                        is_wicket,
-                        is_impact_ball,
-                        score / 250.0,
-                        wkts / 10.0,
-                        balls_rem / 120.0,
-                        target_runs / 250.0,
-                        runs_need / 250.0,
-                        pp_flag,
-                        toss_bat_first,
-                        post_impact_flag,
-                    ] + pair_form]],
-                    dtype=torch.float32,
-                    device=device,
-                )
-                new_chase = torch.tensor(
-                    [[compute_chase_state_vector(score, wkts, legal_balls, float(target_runs), target_balls)]],
-                    dtype=torch.float32,
-                    device=device,
-                )
-
-                append_long = {
-                    "batter_ids": vocab.encode_player(batter_this_ball),
-                    "non_striker_ids": vocab.encode_player(non_striker_this_ball),
-                    "bowler_ids": vocab.encode_player(bowler_name),
-                    "batting_team_ids": int(cur_dec["batting_team_ids"][0, 0].item()),
-                    "bowling_team_ids": int(cur_dec["bowling_team_ids"][0, 0].item()),
-                    "venue_ids": int(cur_dec["venue_ids"][0, 0].item()),
-                    "innings_ids": 1,
-                    "extra_type_ids": extra_id,
-                    "wicket_kind_ids": WICKET_KIND_TO_ID["caught"] if is_wicket else WICKET_KIND_TO_ID["none"],
-                }
-                for k, val in append_long.items():
-                    t_val = torch.tensor([[val]], dtype=torch.long, device=device)
-                    cur_dec[k] = torch.cat([cur_dec[k], t_val], dim=1)
-                cur_dec["cont_features"] = torch.cat([cur_dec["cont_features"], new_cont], dim=1)
-                cur_dec["chase_state"] = torch.cat([cur_dec["chase_state"], new_chase], dim=1)
-                cur_dec["attention_mask"] = torch.cat(
-                    [cur_dec["attention_mask"], torch.ones((1, 1), dtype=torch.bool, device=device)],
-                    dim=1,
-                )
-
-            if score >= target_runs:
-                wins += 1
-            final_scores.append(score)
-
+    elapsed = time.perf_counter() - t0
     actual_winner = info.get("outcome", {}).get(
         "winner", info.get("outcome", {}).get("result", "unknown")
     )
-    avg_score = sum(final_scores) / len(final_scores)
-    print(f"Match {match['match_id']} ({info['date']}) | {defending_team} vs {chasing_team} (Target: {target_runs})")
-    print(f"Simulated from end of over {init_over + 1} ({init_score}/{init_wkts} in {init_legal_balls} balls)")
-    print(f"Direct win_head prob at checkpoint: {init_win_prob * 100:.1f}%")
+    print(f"Match {match['match_id']} ({match_date}) | {team1} vs {team2} @ {venue_name}")
+    print(desc)
     print(
-        f"Monte Carlo ({num_sims} rollouts): {chasing_team} win rate = {wins / num_sims * 100:.1f}% | "
-        f"mean final score = {avg_score:.1f} | avg extras/sim = {sim_extras_total / num_sims:.1f} | "
-        f"actual winner = {actual_winner}"
+        f"Monte Carlo ({num_sims} batched rollouts in {elapsed:.2f}s): "
+        f"{team2} win rate = {wins_team2 / num_sims * 100:.1f}% "
+        f"({team1} = {(num_sims - wins_team2) / num_sims * 100:.1f}%) | "
+        f"mean 1st inn = {sum(inn1_scores)/num_sims:.1f} (actual {actual_inn1}) | "
+        f"mean 2nd inn = {sum(inn2_scores)/num_sims:.1f} | "
+        f"avg extras/sim = {extras_total / num_sims:.1f} | actual winner = {actual_winner}"
     )
+    return {
+        "team1": team1,
+        "team2": team2,
+        "team2_win_prob": wins_team2 / num_sims,
+        "inn1_scores": inn1_scores,
+        "inn2_scores": inn2_scores,
+        "elapsed_sec": elapsed,
+    }
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Trace live 1st & 2nd innings win probability or simulate a chase."
+        description="Trace live 1st & 2nd innings win probability or simulate from Ball 1 / Chase."
     )
     parser.add_argument("--checkpoint", type=Path, default=Path("data/encoder_decoder_checkpoint.pt"))
     parser.add_argument("--matches", type=Path, default=Path("data/test_matches.json"))
     parser.add_argument("--match-id", type=str, default=None)
     parser.add_argument("--index", type=int, default=0)
     parser.add_argument("--mode", choices=("trace", "simulate"), default="trace")
+    parser.add_argument("--from-innings", type=int, choices=(1, 2), default=2)
     parser.add_argument("--from-over", type=int, default=6)
     parser.add_argument("--num-sims", type=int, default=50)
     parser.add_argument("--seed", type=int, default=42)
@@ -577,7 +830,17 @@ def main() -> None:
     if args.mode == "trace":
         run_trace(model, vocab, form_index, match, device)
     else:
-        run_simulation(model, vocab, form_index, match, args.from_over, args.num_sims, args.seed, device)
+        run_simulation(
+            model,
+            vocab,
+            form_index,
+            match,
+            args.from_innings,
+            args.from_over,
+            args.num_sims,
+            args.seed,
+            device,
+        )
 
 
 if __name__ == "__main__":

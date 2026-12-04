@@ -24,7 +24,7 @@ from player_stats import PlayerFormIndex
 
 def move_batch_to_device(batch: dict[str, Any], device: torch.device) -> dict[str, Any]:
     """Move nested encoder-decoder batch tensors onto the target device."""
-    return {
+    out: dict[str, Any] = {
         "enc": {k: v.to(device) for k, v in batch["enc"].items()},
         "dec": {k: v.to(device) for k, v in batch["dec"].items()},
         "next_query": {k: v.to(device) for k, v in batch["next_query"].items()},
@@ -33,6 +33,13 @@ def move_batch_to_device(batch: dict[str, Any], device: torch.device) -> dict[st
         "target_enc_win": batch["target_enc_win"].to(device),
         "target_enc_total": batch["target_enc_total"].to(device),
     }
+    if "enc_next_query" in batch:
+        out["enc_next_query"] = {
+            k: v.to(device) for k, v in batch["enc_next_query"].items()
+        }
+    if "target_enc_outcome" in batch:
+        out["target_enc_outcome"] = batch["target_enc_outcome"].to(device)
+    return out
 
 
 def evaluate(
