@@ -10,6 +10,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from dataset import (
+    NUM_CHASE_STATE_FEATURES,
     NUM_CONTINUOUS_FEATURES,
     NUM_EXTRA_CLASSES,
     NUM_NEXT_CONTINUOUS_FEATURES,
@@ -67,7 +68,7 @@ class DeliveryEmbedding(nn.Module):
             + 2 * cfg.d_team  # batting_team, bowling_team
             + cfg.d_venue
             + 3 * cfg.d_meta  # innings, extra_type, wicket_kind
-            + cfg.d_player    # continuous state projection
+            + cfg.d_player    # continuous state + rolling player form projection
         )
         self.fusion = nn.Sequential(
             nn.Linear(concat_dim, cfg.d_model),
@@ -220,13 +221,13 @@ class CrossAttentionDecoderBlock(nn.Module):
 
 
 class BallByBallSelfAttentionEncoder(nn.Module):
-    """Bidirectional (or causal) self-attention encoder over a delivery sequence."""
+    """Causal or bidirectional self-attention encoder over a delivery sequence."""
 
     def __init__(
         self,
         cfg: ModelConfig,
         embedding: DeliveryEmbedding | None = None,
-        causal: bool = False,
+        causal: bool = True,
     ) -> None:
         super().__init__()
         self.cfg = cfg
@@ -356,22 +357,44 @@ class ChaseCrossAttentionDecoder(nn.Module):
 
 
 class InningsEncoderDecoder(nn.Module):
-    """Encoder-decoder model with next-ball actor conditioning and win probability head."""
+    """Full-match encoder-decoder with 1st-innings projection, next-ball outcomes, and win prob."""
 
-    def __init__(self, cfg: ModelConfig, win_loss_weight: float = 2.0) -> None:
+    def __init__(
+        self,
+        cfg: ModelConfig,
+        win_loss_weight: float = 2.0,
+        enc_loss_weight: float = 1.0,
+    ) -> None:
         super().__init__()
         self.cfg = cfg
         self.win_loss_weight = win_loss_weight
+        self.enc_loss_weight = enc_loss_weight
         self.shared_embedding = DeliveryEmbedding(cfg)
 
+        # Causal encoder allows leak-free live 1st-innings projection & win prob at every ball.
         self.encoder = BallByBallSelfAttentionEncoder(
-            cfg, embedding=self.shared_embedding, causal=False
+            cfg, embedding=self.shared_embedding, causal=True
         )
         self.decoder = ChaseCrossAttentionDecoder(
             cfg, embedding=self.shared_embedding
         )
 
-        # Pre-delivery query for ball t+1: (next_batter, next_non_striker, next_bowler, over/ball/pp)
+        # 1st-innings heads: [enc_seq, cum_score/250, balls_rem/120, wkts_in_hand/10, cur_rr/24]
+        enc_head_in = cfg.d_model + 4
+        self.enc_total_head = nn.Sequential(
+            nn.Linear(enc_head_in, cfg.d_model // 2),
+            nn.GELU(),
+            nn.Dropout(cfg.dropout),
+            nn.Linear(cfg.d_model // 2, 1),
+        )
+        self.enc_win_head = nn.Sequential(
+            nn.Linear(enc_head_in, cfg.d_model // 2),
+            nn.GELU(),
+            nn.Dropout(cfg.dropout),
+            nn.Linear(cfg.d_model // 2, 1),
+        )
+
+        # Pre-delivery query for ball t+1 in 2nd innings
         next_query_in_dim = 3 * cfg.d_player + NUM_NEXT_CONTINUOUS_FEATURES
         self.next_query_proj = nn.Sequential(
             nn.Linear(next_query_in_dim, cfg.d_model),
@@ -386,8 +409,14 @@ class InningsEncoderDecoder(nn.Module):
             nn.Linear(cfg.d_model, NUM_OUTCOME_CLASSES),
         )
         self.win_head = nn.Sequential(
+            nn.Linear(cfg.d_model + NUM_CHASE_STATE_FEATURES, cfg.d_model),
+            nn.LayerNorm(cfg.d_model),
+            nn.GELU(),
             nn.Dropout(cfg.dropout),
-            nn.Linear(cfg.d_model, 1),
+            nn.Linear(cfg.d_model, cfg.d_model // 2),
+            nn.GELU(),
+            nn.Dropout(cfg.dropout),
+            nn.Linear(cfg.d_model // 2, 1),
         )
 
     def _encode_next_query(self, next_query: dict[str, torch.Tensor]) -> torch.Tensor:
@@ -412,9 +441,25 @@ class InningsEncoderDecoder(nn.Module):
         dec_batch = batch["dec"]
 
         enc_out = self.encoder(enc_batch, return_attentions=return_attentions)
+        enc_seq = enc_out["sequence_output"]
+
+        # 1st-innings live projected final total & 1st-innings batting team win probability
+        enc_cum_score = enc_batch["cont_features"][:, :, 7:8]
+        enc_state_tail = enc_batch["chase_state"][:, :, 1:4]  # balls_rem, wkts_in_hand, cur_rr
+        enc_head_in = torch.cat([enc_seq, enc_cum_score, enc_state_tail], dim=-1)
+        raw_rem_runs = F.softplus(self.enc_total_head(enc_head_in))
+        # Clamp remaining runs to 0 when innings is finished (balls_rem == 0 or wkts_in_hand == 0)
+        enc_active = (
+            (enc_state_tail[:, :, 0:1] > 0.0) & (enc_state_tail[:, :, 1:2] > 0.0)
+        )
+        enc_rem_runs = torch.where(enc_active, raw_rem_runs, torch.zeros_like(raw_rem_runs))
+        enc_proj_total = (enc_cum_score + enc_rem_runs).squeeze(-1)
+        enc_win_prob = torch.sigmoid(self.enc_win_head(enc_head_in)).squeeze(-1)
+
+        # 2nd-innings cross-attention decoder
         dec_out = self.decoder(
             dec_batch,
-            memory=enc_out["sequence_output"],
+            memory=enc_seq,
             enc_attention_mask=enc_batch["attention_mask"],
             return_attentions=return_attentions,
         )
@@ -422,12 +467,25 @@ class InningsEncoderDecoder(nn.Module):
         dec_seq = dec_out["sequence_output"]
         next_ctx = self._encode_next_query(batch["next_query"])
         outcome_logits = self.outcome_head(torch.cat([dec_seq, next_ctx], dim=-1))
-        win_prob = torch.sigmoid(self.win_head(dec_seq)).squeeze(-1)
+
+        chase_state = dec_batch["chase_state"]
+        raw_win_prob = torch.sigmoid(
+            self.win_head(torch.cat([dec_seq, chase_state], dim=-1))
+        ).squeeze(-1)
+        target_reached = chase_state[:, :, 6] > 0.5
+        chase_failed = chase_state[:, :, 7] > 0.5
+        win_prob = torch.where(
+            target_reached,
+            torch.ones_like(raw_win_prob),
+            torch.where(chase_failed, torch.zeros_like(raw_win_prob), raw_win_prob),
+        )
 
         out: dict[str, Any] = {
             "outcome_logits": outcome_logits,
             "win_prob": win_prob,
-            "encoder_memory": enc_out["sequence_output"],
+            "enc_proj_total": enc_proj_total,
+            "enc_win_prob": enc_win_prob,
+            "encoder_memory": enc_seq,
             "first_innings_embedding": enc_out["pooled_embedding"],
             "decoder_sequence_output": dec_seq,
         }
@@ -442,7 +500,7 @@ class InningsEncoderDecoder(nn.Module):
         outputs: dict[str, Any],
         batch: dict[str, Any],
     ) -> dict[str, torch.Tensor]:
-        """Compute 7-class next-ball CrossEntropy + binary chase win MSE loss."""
+        """Compute multi-task loss across 2nd-innings next-ball/win and 1st-innings total/win."""
         outcome_loss = F.cross_entropy(
             outputs["outcome_logits"].view(-1, NUM_OUTCOME_CLASSES),
             batch["target_outcome"].view(-1),
@@ -459,9 +517,36 @@ class InningsEncoderDecoder(nn.Module):
         else:
             win_mse = outputs["win_prob"].sum() * 0.0
 
-        total_loss = outcome_loss + self.win_loss_weight * win_mse
+        enc_mask = batch["enc"]["attention_mask"].view(-1)
+        enc_total_target = batch["target_enc_total"].view(-1)
+        valid_enc_total = enc_mask & (enc_total_target >= 0)
+        if valid_enc_total.any():
+            enc_total_mse = F.mse_loss(
+                outputs["enc_proj_total"].view(-1)[valid_enc_total],
+                enc_total_target[valid_enc_total],
+            )
+        else:
+            enc_total_mse = outputs["enc_proj_total"].sum() * 0.0
+
+        enc_win_target = batch["target_enc_win"].view(-1)
+        valid_enc_win = enc_mask & (enc_win_target >= 0)
+        if valid_enc_win.any():
+            enc_win_mse = F.mse_loss(
+                outputs["enc_win_prob"].view(-1)[valid_enc_win],
+                enc_win_target[valid_enc_win],
+            )
+        else:
+            enc_win_mse = outputs["enc_win_prob"].sum() * 0.0
+
+        total_loss = (
+            outcome_loss
+            + self.win_loss_weight * win_mse
+            + self.enc_loss_weight * (enc_total_mse * 4.0 + enc_win_mse)
+        )
         return {
             "loss": total_loss,
             "outcome_loss": outcome_loss,
             "win_mse": win_mse,
+            "enc_total_mse": enc_total_mse,
+            "enc_win_mse": enc_win_mse,
         }

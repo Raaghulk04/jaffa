@@ -11,6 +11,8 @@ from typing import Any
 import torch
 from torch.utils.data import Dataset
 
+from player_stats import NUM_PLAYER_FORM_FEATURES, PlayerFormIndex
+
 PAD_TOKEN = "<PAD>"
 UNK_TOKEN = "<UNK>"
 
@@ -42,8 +44,9 @@ WICKET_KIND_TO_ID: dict[str, int] = {
 NEXT_BALL_OUTCOME_LABELS: tuple[str, ...] = ("0", "1", "2", "3/5", "4", "6+", "wicket")
 NUM_OUTCOME_CLASSES = len(NEXT_BALL_OUTCOME_LABELS)
 
-NUM_CONTINUOUS_FEATURES = 15  # 14 ball/chase-state features + post_impact_rule
-NUM_NEXT_CONTINUOUS_FEATURES = 3  # next_over/20, next_ball_in_over/6, next_is_powerplay
+NUM_CONTINUOUS_FEATURES = 15 + NUM_PLAYER_FORM_FEATURES  # 15 state + 8 player form
+NUM_NEXT_CONTINUOUS_FEATURES = 3 + NUM_PLAYER_FORM_FEATURES  # over, ball, pp + 8 player form
+NUM_CHASE_STATE_FEATURES = 8  # explicit scoreboard math for win_head
 NUM_EXTRA_CLASSES = len(EXTRA_TYPE_TO_ID)
 NUM_WICKET_KINDS = len(WICKET_KIND_TO_ID)
 
@@ -108,6 +111,64 @@ def is_post_impact_rule(info: dict[str, Any]) -> bool:
         return bool(info["post_impact_rule"])
     year_str = str(info.get("date", ""))[:4]
     return year_str.isdigit() and int(year_str) >= 2023
+
+
+def overs_to_balls(overs_val: float | int) -> int:
+    """Convert cricket overs notation (e.g. 9.2 -> 56 balls, 20 -> 120 balls) to legal balls."""
+    whole_overs = int(overs_val)
+    partial_balls = round((float(overs_val) - whole_overs) * 10)
+    return whole_overs * 6 + partial_balls
+
+
+def compute_chase_state_vector(
+    cum_score: int,
+    cum_wickets: int,
+    legal_balls: int,
+    target_runs: float,
+    target_total_balls: int,
+) -> list[float]:
+    """Compute normalized non-leaking scoreboard features after a delivery completes."""
+    balls_remaining = max(target_total_balls - legal_balls, 0)
+    wickets_in_hand = max(10 - cum_wickets, 0)
+    current_rr = cum_score * 6.0 / max(legal_balls, 1)
+
+    if target_runs <= 0:
+        return [
+            0.0,
+            balls_remaining / 120.0,
+            wickets_in_hand / 10.0,
+            min(current_rr / 24.0, 1.5),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ]
+
+    runs_needed = max(target_runs - cum_score, 0.0)
+    if runs_needed == 0.0:
+        req_rr = 0.0
+    elif balls_remaining == 0:
+        req_rr = 36.0
+    else:
+        req_rr = min(runs_needed * 6.0 / balls_remaining, 36.0)
+
+    rate_diff = max(min((current_rr - req_rr) / 12.0, 1.5), -1.5)
+    target_reached = 1.0 if cum_score >= target_runs else 0.0
+    # Strict loss when out of balls or wickets and >=2 runs short (1 run short is a tie/super over).
+    chase_failed = 1.0 if (
+        runs_needed >= 2.0 and (balls_remaining == 0 or cum_wickets >= 10)
+    ) else 0.0
+
+    return [
+        runs_needed / 250.0,
+        balls_remaining / 120.0,
+        wickets_in_hand / 10.0,
+        min(current_rr / 24.0, 1.5),
+        min(req_rr / 24.0, 1.5),
+        rate_diff,
+        target_reached,
+        chase_failed,
+    ]
 
 
 @dataclass
@@ -182,9 +243,12 @@ def encode_innings_sequence(
     inn_idx: int,
     info: dict[str, Any],
     vocab: MatchVocab,
-) -> tuple[dict[str, torch.Tensor], list[int], list[list[float]]]:
-    """Encode a single innings into delivery tensors, 7-class outcomes, and pre-ball queries."""
+    match_id: str = "",
+    form_index: PlayerFormIndex | None = None,
+) -> tuple[dict[str, torch.Tensor], list[int], list[list[float]], int]:
+    """Encode one innings into delivery tensors, 7-class outcomes, pre-ball queries, and final score."""
     teams = info.get("teams", [])
+    match_date = info.get("date", "")
     venue_id = vocab.encode_venue(info.get("venue", "unknown"))
     toss = info.get("toss", {})
     toss_winner = toss.get("winner", "")
@@ -203,7 +267,9 @@ def encode_innings_sequence(
     ) else 0.0
 
     powerplays = inn.get("powerplays", [])
-    target_runs = float(inn.get("target", {}).get("runs", 0))
+    target_info = inn.get("target", {})
+    target_runs = float(target_info.get("runs", 0))
+    target_total_balls = overs_to_balls(target_info.get("overs", 20))
 
     batter_ids: list[int] = []
     non_striker_ids: list[int] = []
@@ -215,12 +281,18 @@ def encode_innings_sequence(
     extra_type_ids: list[int] = []
     wicket_kind_ids: list[int] = []
     cont_features: list[list[float]] = []
+    chase_state: list[list[float]] = []
     pre_ball_cont: list[list[float]] = []
     outcomes_7: list[int] = []
 
     cum_score = 0
     cum_wickets = 0
     legal_balls = 0
+
+    default_pair = (
+        PlayerFormIndex.default_player_vector()[:4]
+        + PlayerFormIndex.default_player_vector()[4:8]
+    )
 
     for over_obj in inn.get("overs", []):
         over_num = int(over_obj["over"])
@@ -251,8 +323,15 @@ def encode_innings_sequence(
             ) else 0.0
 
             pp_flag = 1.0 if is_in_powerplay(over_num, ball_pos, powerplays) else 0.0
-            balls_remaining = max(120 - legal_balls, 0)
+            balls_remaining = max(target_total_balls - legal_balls, 0)
             runs_needed = max(target_runs - cum_score, 0.0) if target_runs > 0 else 0.0
+
+            if form_index is not None:
+                pair_form = form_index.get_pair_form(
+                    deliv["batter"], deliv["bowler"], match_date, match_id
+                )
+            else:
+                pair_form = default_pair
 
             batter_ids.append(vocab.encode_player(deliv["batter"]))
             non_striker_ids.append(vocab.encode_player(deliv["non_striker"]))
@@ -282,8 +361,20 @@ def encode_innings_sequence(
                     toss_bat_first,
                     post_impact_flag,
                 ]
+                + pair_form
             )
-            pre_ball_cont.append([over_num / 20.0, min(ball_pos, 10) / 6.0, pp_flag])
+            chase_state.append(
+                compute_chase_state_vector(
+                    cum_score=cum_score,
+                    cum_wickets=cum_wickets,
+                    legal_balls=legal_balls,
+                    target_runs=target_runs,
+                    target_total_balls=target_total_balls,
+                )
+            )
+            pre_ball_cont.append(
+                [over_num / 20.0, min(ball_pos, 10) / 6.0, pp_flag] + pair_form
+            )
             outcomes_7.append(resolve_7class_outcome(total_runs, has_wicket))
 
     tensors = {
@@ -297,32 +388,38 @@ def encode_innings_sequence(
         "extra_type_ids": torch.tensor(extra_type_ids, dtype=torch.long),
         "wicket_kind_ids": torch.tensor(wicket_kind_ids, dtype=torch.long),
         "cont_features": torch.tensor(cont_features, dtype=torch.float32),
+        "chase_state": torch.tensor(chase_state, dtype=torch.float32),
     }
-    return tensors, outcomes_7, pre_ball_cont
+    return tensors, outcomes_7, pre_ball_cont, cum_score
 
 
-def resolve_chase_win_label(match: dict[str, Any], chasing_team: str) -> float:
-    """Return 1.0 if chasing team won, 0.0 if defending team won, or -1.0 if no result."""
+def resolve_team_win_label(match: dict[str, Any], team: str) -> float:
+    """Return 1.0 if team won, 0.0 if lost, or -1.0 if no result."""
     outcome = match["info"].get("outcome", {})
     winner = outcome.get("winner") or outcome.get("eliminator")
     if not winner:
         return -1.0
-    return 1.0 if winner == chasing_team else 0.0
+    return 1.0 if winner == team else 0.0
 
 
 def encode_innings_pair(
-    match: dict[str, Any], vocab: MatchVocab
+    match: dict[str, Any],
+    vocab: MatchVocab,
+    form_index: PlayerFormIndex | None = None,
 ) -> dict[str, Any] | None:
-    """Pair 1st innings (encoder) and 2nd innings (decoder) with non-leaking next-ball context."""
+    """Pair 1st innings (encoder) and 2nd innings (decoder) with rolling player form and targets."""
     regular_innings = [
         inn for inn in match.get("innings", []) if not inn.get("super_over", False)
     ]
     if len(regular_innings) < 2:
         return None
 
-    enc_seq, _, _ = encode_innings_sequence(regular_innings[0], 0, match["info"], vocab)
-    dec_seq, dec_outcomes, dec_pre_ball = encode_innings_sequence(
-        regular_innings[1], 1, match["info"], vocab
+    match_id = match.get("match_id", "")
+    enc_seq, _, _, inn1_final_total = encode_innings_sequence(
+        regular_innings[0], 0, match["info"], vocab, match_id=match_id, form_index=form_index
+    )
+    dec_seq, dec_outcomes, dec_pre_ball, _ = encode_innings_sequence(
+        regular_innings[1], 1, match["info"], vocab, match_id=match_id, form_index=form_index
     )
 
     t1 = enc_seq["batter_ids"].numel()
@@ -330,19 +427,19 @@ def encode_innings_pair(
     if t1 == 0 or t2 <= 1:
         return None
 
-    # Pre-delivery query for ball t+1 (strictly pre-bowl facts: actors, over, ball, powerplay).
+    # Pre-delivery query for ball t+1 (actors, over/ball/pp, and rolling player form).
     next_batter = torch.cat([dec_seq["batter_ids"][1:], torch.zeros(1, dtype=torch.long)])
     next_non_striker = torch.cat(
         [dec_seq["non_striker_ids"][1:], torch.zeros(1, dtype=torch.long)]
     )
     next_bowler = torch.cat([dec_seq["bowler_ids"][1:], torch.zeros(1, dtype=torch.long)])
     next_cont = torch.tensor(
-        dec_pre_ball[1:] + [[0.0, 0.0, 0.0]], dtype=torch.float32
+        dec_pre_ball[1:] + [[0.0] * NUM_NEXT_CONTINUOUS_FEATURES], dtype=torch.float32
     )
 
     target_outcome = dec_outcomes[1:] + [-100]
-    chase_win = resolve_chase_win_label(match, regular_innings[1]["team"])
-    target_win = [chase_win] * t2
+    chase_win = resolve_team_win_label(match, regular_innings[1]["team"])
+    inn1_win = resolve_team_win_label(match, regular_innings[0]["team"])
 
     return {
         "enc": enc_seq,
@@ -354,7 +451,9 @@ def encode_innings_pair(
             "cont_features": next_cont,
         },
         "target_outcome": torch.tensor(target_outcome, dtype=torch.long),
-        "target_win": torch.tensor(target_win, dtype=torch.float32),
+        "target_win": torch.tensor([chase_win] * t2, dtype=torch.float32),
+        "target_enc_win": torch.tensor([inn1_win] * t1, dtype=torch.float32),
+        "target_enc_total": torch.tensor([inn1_final_total / 250.0] * t1, dtype=torch.float32),
         "post_impact_rule": is_post_impact_rule(match["info"]),
     }
 
@@ -362,11 +461,17 @@ def encode_innings_pair(
 class InningsChaseDataset(Dataset):
     """Dataset pairing 1st innings (encoder) with 2nd innings chase (decoder)."""
 
-    def __init__(self, matches: list[dict[str, Any]], vocab: MatchVocab) -> None:
+    def __init__(
+        self,
+        matches: list[dict[str, Any]],
+        vocab: MatchVocab,
+        form_index: PlayerFormIndex | None = None,
+    ) -> None:
         self.vocab = vocab
+        self.form_index = form_index
         self.samples: list[dict[str, Any]] = []
         for match in matches:
-            pair = encode_innings_pair(match, vocab)
+            pair = encode_innings_pair(match, vocab, form_index=form_index)
             if pair is not None:
                 self.samples.append(pair)
 
@@ -390,6 +495,9 @@ def _pad_sequence_group(
     out["cont_features"] = torch.zeros(
         (batch_size, max_len, NUM_CONTINUOUS_FEATURES), dtype=torch.float32
     )
+    out["chase_state"] = torch.zeros(
+        (batch_size, max_len, NUM_CHASE_STATE_FEATURES), dtype=torch.float32
+    )
     out["attention_mask"] = torch.zeros((batch_size, max_len), dtype=torch.bool)
 
     for b_idx, it in enumerate(items):
@@ -397,6 +505,7 @@ def _pad_sequence_group(
         for k in SEQ_LONG_KEYS:
             out[k][b_idx, :seq_len] = it[k]
         out["cont_features"][b_idx, :seq_len] = it["cont_features"]
+        out["chase_state"][b_idx, :seq_len] = it["chase_state"]
         out["attention_mask"][b_idx, :seq_len] = True
 
     return out
@@ -410,6 +519,7 @@ def collate_innings_pair_batch(
     dec_batch = _pad_sequence_group([item["dec"] for item in batch])
 
     batch_size = len(batch)
+    max_t1 = enc_batch["batter_ids"].shape[1]
     max_t2 = dec_batch["batter_ids"].shape[1]
 
     next_query: dict[str, torch.Tensor] = {
@@ -422,14 +532,19 @@ def collate_innings_pair_batch(
     }
     target_outcome = torch.full((batch_size, max_t2), -100, dtype=torch.long)
     target_win = torch.full((batch_size, max_t2), -1.0, dtype=torch.float32)
+    target_enc_win = torch.full((batch_size, max_t1), -1.0, dtype=torch.float32)
+    target_enc_total = torch.full((batch_size, max_t1), -1.0, dtype=torch.float32)
 
     for b_idx, item in enumerate(batch):
-        seq_len = item["target_outcome"].shape[0]
+        t1 = item["target_enc_win"].shape[0]
+        t2 = item["target_outcome"].shape[0]
         nq = item["next_query"]
         for k in ("batter_ids", "non_striker_ids", "bowler_ids", "cont_features"):
-            next_query[k][b_idx, :seq_len] = nq[k]
-        target_outcome[b_idx, :seq_len] = item["target_outcome"]
-        target_win[b_idx, :seq_len] = item["target_win"]
+            next_query[k][b_idx, :t2] = nq[k]
+        target_outcome[b_idx, :t2] = item["target_outcome"]
+        target_win[b_idx, :t2] = item["target_win"]
+        target_enc_win[b_idx, :t1] = item["target_enc_win"]
+        target_enc_total[b_idx, :t1] = item["target_enc_total"]
 
     return {
         "enc": enc_batch,
@@ -437,6 +552,8 @@ def collate_innings_pair_batch(
         "next_query": next_query,
         "target_outcome": target_outcome,
         "target_win": target_win,
+        "target_enc_win": target_enc_win,
+        "target_enc_total": target_enc_total,
     }
 
 

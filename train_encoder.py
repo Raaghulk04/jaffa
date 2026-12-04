@@ -1,4 +1,4 @@
-"""Train the 1st-innings encoder + 2nd-innings cross-attention decoder on a training suite."""
+"""Train the full-match 1st-innings encoder + 2nd-innings cross-attention decoder."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from dataset import (
     split_matches_random,
 )
 from encoder import InningsEncoderDecoder, ModelConfig
+from player_stats import PlayerFormIndex
 
 
 def move_batch_to_device(batch: dict[str, Any], device: torch.device) -> dict[str, Any]:
@@ -29,6 +30,8 @@ def move_batch_to_device(batch: dict[str, Any], device: torch.device) -> dict[st
         "next_query": {k: v.to(device) for k, v in batch["next_query"].items()},
         "target_outcome": batch["target_outcome"].to(device),
         "target_win": batch["target_win"].to(device),
+        "target_enc_win": batch["target_enc_win"].to(device),
+        "target_enc_total": batch["target_enc_total"].to(device),
     }
 
 
@@ -37,11 +40,12 @@ def evaluate(
     loader: DataLoader,
     device: torch.device,
 ) -> dict[str, Any]:
-    """Evaluate 7-class next-ball accuracy and binary win MSE/accuracy on a DataLoader."""
+    """Evaluate 1st-innings projection/win and 2nd-innings next-ball/win metrics."""
     model.eval()
     total_loss = 0.0
     total_outcome_loss = 0.0
     total_win_mse = 0.0
+    total_enc_win_mse = 0.0
     total_batches = 0
 
     outcome_correct = 0
@@ -51,6 +55,14 @@ def evaluate(
 
     win_correct = 0
     win_count = 0
+    final_win_correct = 0
+    final_win_sq_err = 0.0
+    final_win_count = 0
+
+    enc_win_correct = 0
+    enc_win_count = 0
+    enc_total_abs_err = 0.0
+    enc_total_count = 0
 
     with torch.no_grad():
         for raw_batch in loader:
@@ -61,6 +73,7 @@ def evaluate(
             total_loss += losses["loss"].item()
             total_outcome_loss += losses["outcome_loss"].item()
             total_win_mse += losses["win_mse"].item()
+            total_enc_win_mse += losses["enc_win_mse"].item()
             total_batches += 1
 
             outcome_mask = batch["target_outcome"] != -100
@@ -83,6 +96,34 @@ def evaluate(
                 )
                 win_count += win_mask.sum().item()
 
+            lengths = batch["dec"]["attention_mask"].sum(dim=1) - 1
+            for i in range(outputs["win_prob"].shape[0]):
+                t_last = int(lengths[i].item())
+                tgt = float(batch["target_win"][i, t_last].item())
+                if tgt >= 0:
+                    pred_p = float(outputs["win_prob"][i, t_last].item())
+                    final_win_sq_err += (pred_p - tgt) ** 2
+                    final_win_correct += int((pred_p >= 0.5) == (tgt >= 0.5))
+                    final_win_count += 1
+
+            enc_mask = batch["enc"]["attention_mask"]
+            valid_enc_total = enc_mask & (batch["target_enc_total"] >= 0)
+            if valid_enc_total.any():
+                err_runs = (
+                    (outputs["enc_proj_total"][valid_enc_total] - batch["target_enc_total"][valid_enc_total]).abs()
+                    * 250.0
+                )
+                enc_total_abs_err += err_runs.sum().item()
+                enc_total_count += valid_enc_total.sum().item()
+
+            valid_enc_win = enc_mask & (batch["target_enc_win"] >= 0)
+            if valid_enc_win.any():
+                enc_win_preds = (outputs["enc_win_prob"] >= 0.5).float()
+                enc_win_correct += (
+                    (enc_win_preds[valid_enc_win] == batch["target_enc_win"][valid_enc_win]).sum().item()
+                )
+                enc_win_count += valid_enc_win.sum().item()
+
     denom = max(total_batches, 1)
     per_class_acc = {
         label: (
@@ -98,6 +139,11 @@ def evaluate(
         "win_mse": total_win_mse / denom,
         "outcome_acc": outcome_correct / max(outcome_count, 1),
         "win_acc": win_correct / max(win_count, 1),
+        "final_win_mse": final_win_sq_err / max(final_win_count, 1),
+        "final_win_acc": final_win_correct / max(final_win_count, 1),
+        "enc_total_mae": enc_total_abs_err / max(enc_total_count, 1),
+        "enc_win_mse": total_enc_win_mse / denom,
+        "enc_win_acc": enc_win_correct / max(enc_win_count, 1),
         "per_class_acc": per_class_acc,
         "per_class_total": dict(zip(NEXT_BALL_OUTCOME_LABELS, per_class_total)),
     }
@@ -108,7 +154,9 @@ def _save_checkpoint(
     model: InningsEncoderDecoder,
     cfg: ModelConfig,
     vocab: MatchVocab,
+    form_index: PlayerFormIndex,
     win_loss_weight: float,
+    enc_loss_weight: float,
     metrics: dict[str, Any],
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -116,7 +164,9 @@ def _save_checkpoint(
         {
             "config": cfg.to_dict(),
             "vocab": vocab.to_dict(),
+            "form_index": form_index.to_dict(),
             "win_loss_weight": win_loss_weight,
+            "enc_loss_weight": enc_loss_weight,
             "model_state_dict": model.state_dict(),
             "encoder_state_dict": model.encoder.state_dict(),
             "decoder_state_dict": model.decoder.state_dict(),
@@ -138,9 +188,11 @@ def train(args: argparse.Namespace) -> None:
     else:
         fit_matches, val_matches = train_suite, []
 
-    # Build vocab strictly from the training suite (never from test data).
+    # Build vocab and player form strictly from fit_matches (never from val/test).
     vocab = MatchVocab.build(fit_matches)
-    train_ds = InningsChaseDataset(fit_matches, vocab)
+    form_index = PlayerFormIndex.build(fit_matches)
+
+    train_ds = InningsChaseDataset(fit_matches, vocab, form_index=form_index)
     train_loader = DataLoader(
         train_ds,
         batch_size=args.batch_size,
@@ -150,7 +202,7 @@ def train(args: argparse.Namespace) -> None:
 
     val_loader: DataLoader | None = None
     if val_matches:
-        val_ds = InningsChaseDataset(val_matches, vocab)
+        val_ds = InningsChaseDataset(val_matches, vocab, form_index=form_index)
         val_loader = DataLoader(
             val_ds,
             batch_size=args.batch_size,
@@ -169,7 +221,11 @@ def train(args: argparse.Namespace) -> None:
         d_ff=args.d_ff,
         dropout=args.dropout,
     )
-    model = InningsEncoderDecoder(cfg, win_loss_weight=args.win_loss_weight).to(device)
+    model = InningsEncoderDecoder(
+        cfg,
+        win_loss_weight=args.win_loss_weight,
+        enc_loss_weight=args.enc_loss_weight,
+    ).to(device)
     total_params = sum(p.numel() for p in model.parameters())
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=args.lr, weight_decay=args.weight_decay
@@ -215,15 +271,22 @@ def train(args: argparse.Namespace) -> None:
             print(
                 f"Epoch {epoch:02d}/{args.epochs:02d} | "
                 f"train_loss={train_loss:.4f} | val_loss={val_metrics['loss']:.4f} | "
-                f"val_7cls_acc={val_metrics['outcome_acc']:.3f} | "
-                f"val_win_mse={val_metrics['win_mse']:.4f} | "
-                f"val_win_acc={val_metrics['win_acc']:.3f}"
+                f"inn1_mae={val_metrics['enc_total_mae']:.1f} | inn1_win={val_metrics['enc_win_acc']:.3f} | "
+                f"7cls_acc={val_metrics['outcome_acc']:.3f} | "
+                f"chase_mse={val_metrics['win_mse']:.4f} | chase_acc={val_metrics['win_acc']:.3f}"
             )
             if val_metrics["loss"] < best_val_loss:
                 best_val_loss = val_metrics["loss"]
                 epochs_no_improve = 0
                 _save_checkpoint(
-                    args.checkpoint, model, cfg, vocab, args.win_loss_weight, val_metrics
+                    args.checkpoint,
+                    model,
+                    cfg,
+                    vocab,
+                    form_index,
+                    args.win_loss_weight,
+                    args.enc_loss_weight,
+                    val_metrics,
                 )
             else:
                 epochs_no_improve += 1
@@ -236,7 +299,14 @@ def train(args: argparse.Namespace) -> None:
 
     if val_loader is None:
         _save_checkpoint(
-            args.checkpoint, model, cfg, vocab, args.win_loss_weight, last_metrics
+            args.checkpoint,
+            model,
+            cfg,
+            vocab,
+            form_index,
+            args.win_loss_weight,
+            args.enc_loss_weight,
+            last_metrics,
         )
 
     print(f"Saved checkpoint -> {args.checkpoint}")
@@ -244,7 +314,7 @@ def train(args: argparse.Namespace) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Train regularized 1st-innings encoder + 2nd-innings cross-attention decoder."
+        description="Train full-match 1st-innings encoder + 2nd-innings cross-attention decoder."
     )
     parser.add_argument(
         "--train-data",
@@ -261,12 +331,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--checkpoint", type=Path, default=Path("data/encoder_decoder_checkpoint.pt")
     )
-    parser.add_argument("--epochs", type=int, default=25)
+    parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--patience", type=int, default=6)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=5e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-2)
     parser.add_argument("--win-loss-weight", type=float, default=2.0)
+    parser.add_argument("--enc-loss-weight", type=float, default=1.0)
     parser.add_argument("--d-model", type=int, default=64)
     parser.add_argument("--num-heads", type=int, default=4)
     parser.add_argument("--enc-layers", type=int, default=2)
