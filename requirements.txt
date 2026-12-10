@@ -1,0 +1,6 @@
+# Runtime only; training and notebook tools are intentionally separate.
+# CPU wheels keep the default server installation free of CUDA dependencies.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0+cpu
+fastapi==0.166.0
+uvicorn[standard]==0.56.0

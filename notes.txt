@@ -1,0 +1,92 @@
+Yes—definitely build it yourself! Both SQLite and async job queues are core backend skills, and Python + FastAPI makes v1 surprisingly straightforward because you don't
+  need external databases or Redis yet (sqlite3, uuid, and concurrent.futures are all built into Python).
+
+  Here is the exact mental model and blueprint for both pieces so you can implement them yourself:
+  ──────
+  1. Storing Matches in SQLite (sqlite3)
+
+  Why do this?
+
+  data/filtered_matches.json is 93 MB. Loading all 1,243 matches into Python dicts on startup wastes hundreds of MB of RAM. With SQLite, all matches live in one file
+  (data/matches.db), and your API only pulls the one match the user clicked on.
+
+  Step A — Design two simple tables
+
+  1. matches (indexed metadata for fast filtering + the raw match JSON blob):
+    CREATE TABLE IF NOT EXISTS matches (
+      match_id TEXT PRIMARY KEY,
+      date TEXT NOT NULL,
+      season TEXT,
+      venue TEXT,
+      team1 TEXT,
+      team2 TEXT,
+      post_impact_rule INTEGER,
+      winner TEXT,
+      match_json TEXT NOT NULL
+    );
+
+  2. trace_cache (optional, saves computed win-worm curves so repeat /trace requests take <5 ms):
+    CREATE TABLE IF NOT EXISTS trace_cache (
+      match_id TEXT PRIMARY KEY,
+      trace_json TEXT NOT NULL
+    );
+
+
+  Step B — One-time loader script (build_db.py)
+
+  • Open data/filtered_matches.json.
+  • Connect with sqlite3.connect("data/matches.db").
+  • Loop through every match and INSERT OR REPLACE its summary fields + json.dumps(match) into matches.
+
+  Step C — How FastAPI queries it
+
+  • List matches (GET /matches): SELECT match_id, date, season, venue, team1, team2, winner FROM matches ORDER BY date DESC LIMIT ? (fast, tiny payload, never parses
+  match_json).
+  • One match (GET /matches/{match_id}/trace): First check trace_cache. If missing, fetch SELECT match_json FROM matches WHERE match_id = ?, run json.loads(...) on that
+  single match, run the model, save to trace_cache, and return it.
+
+  (Gotcha to learn: SQLite connections in Python are thread-sensitive by default. Either open a fresh connection per request with with sqlite3.connect("data/matches.db") as
+  conn: or set check_same_thread=False with read-only queries.)
+  ──────
+  2. Async Simulation Jobs (The "Restaurant Ticket" Pattern)
+
+  Why do this?
+
+  Simulating 30–50 matches takes ~20–48s on CPU. Instead of keeping one HTTP request hanging open until it times out, you give the user a ticket ID immediately and let them
+  check when it's ready.
+
+  The 4-Piece Flow
+
+  1. Job Store (JOBS dictionary in memory for v1):
+    JOBS: dict[str, dict] = {}
+    # Each entry: {"status": "queued" | "running" | "done" | "error", "result": ..., "error": ...}
+  (Later, you can move JOBS into SQLite or Redis so jobs survive server restarts.)
+  2. A 1-worker Thread Pool (ThreadPoolExecutor(max_workers=1)):
+      • Important FastAPI lesson: PyTorch simulations are CPU-bound (not await network I/O). If you run them directly in an async def route, they freeze the whole FastAPI
+      server—nobody else can even load /health or /matches.
+      • Using ThreadPoolExecutor(max_workers=1) runs simulations in a background thread one at a time (automatically queuing extra requests instead of crashing your free
+      server's RAM/CPU!).
+  3. Two Endpoints:
+      • POST /simulate/what-if:
+          • Generate job_id = uuid.uuid4().hex[:8].
+          • Set JOBS[job_id] = {"status": "queued", "result": None, "error": None}.
+          • Submit your simulation worker function to the executor (executor.submit(run_job, job_id, payload)).
+          • Return {"job_id": job_id, "status": "queued"} immediately (< 10 ms).
+      • GET /jobs/{job_id}:
+          • Look up JOBS.get(job_id) (return 404 if not found).
+          • Return JOBS[job_id].
+
+  4. React + TypeScript Polling:
+      • Click "Simulate" → POST /simulate/what-if → save jobId in state.
+      • Start a setInterval every 1500 ms calling GET /jobs/${jobId}.
+      • While "queued" or "running", show a spinner/status; when "done", stop the interval and render the result!
+
+  ──────
+  Suggested Order to Build It Yourself
+
+  1. Write build_db.py and verify you can query matches.db from a quick Python snippet.
+  2. Build a tiny api.py with just /health, /matches, and /matches/{match_id}/trace (plus trace_cache).
+  3. Add /simulate/what-if + /jobs/{job_id} with ThreadPoolExecutor(max_workers=1) and test it via FastAPI's built-in Swagger UI at http://localhost:8000/docs.
+  4. Connect your React + TypeScript repo to it!
+
+  Whenever you write a piece and want a code review—or hit a snag with SQLite locking, CORS, or threading—paste or point me to it and we'll debug it together.

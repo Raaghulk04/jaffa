@@ -134,3 +134,112 @@ Evaluated on `data/test_matches.json` (completely unseen during training and voc
 .venv/bin/python test_encoder.py
 .venv/bin/python benchmark_lgbm.py
 ```
+
+## 6. FastAPI: First Steps
+
+The foundation has three responsibilities:
+
+1. `inference.py` loads the model and computes results as Python dictionaries.
+2. `simulate_chase.py` calls those functions and prints the results in the terminal.
+3. `api.py` loads shared resources once and exposes match and inference endpoints.
+
+`simulation.py` holds the batched rollout engine. `match_tensors.py` prepares model
+inputs for traces and simulations. `inference.py` keeps the loading and prediction
+entry points and re-exports `run_simulation()` so existing imports still work.
+`schemas.py` validates simulation inputs. `jobs.py` is a placeholder for later.
+
+### Understand startup
+
+Read `api.py` first. Its `lifespan` function has a `yield` in the middle:
+
+- Before `yield`, it loads the checkpoint, saved vocabulary, player-form index,
+  and SQLite match metadata. Missing or invalid files prevent startup.
+- While the server runs, these objects live on `app.state`, where routes can reuse them.
+- After `yield`, it releases those references during shutdown.
+
+Importing `api.py` does not load the model. `load_model()` calls `model.eval()`;
+the prediction functions use `torch.inference_mode()` to disable gradient tracking.
+
+### Run it
+
+Use Python 3.12 and the existing virtual environment:
+
+```bash
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m uvicorn api:app --reload
+```
+
+Open http://localhost:8000/docs. The schema is at
+http://localhost:8000/openapi.json.
+
+| Method | Path | Result |
+| :--- | :--- | :--- |
+| GET | `/health` | Model readiness and number of indexed matches |
+| GET | `/v1/matches?limit=20&offset=0` | Paginated metadata, newest first; optional exact `season` and `team` filters |
+| GET | `/v1/matches/{match_id}` | Full historical match JSON |
+| GET | `/v1/matches/{match_id}/trace` | Historical predictions for both innings |
+| POST | `/v1/simulations` | Simulated scores and chase win probability |
+
+For a simulation, send this JSON body using the interactive docs or an HTTP client:
+
+```json
+{
+  "match_id": "335982",
+  "from_innings": 2,
+  "from_over": 6,
+  "num_sims": 20,
+  "seed": 42
+}
+```
+
+`from_over=6` means after six completed overs. Simulation counts must be 1–100,
+and checkpoints must exist in the selected historical innings. Missing matches
+return 404; invalid inputs or matches without two regular innings return 422.
+The simulation request waits for the result. Model calls run one at a time in
+worker threads, while health and metadata endpoints remain available.
+
+These initial endpoints are for local development. Authentication, CORS,
+background jobs, and what-if changes are deferred.
+
+The defaults use `data/encoder_decoder_checkpoint.pt`, `data/matches.db`, and CPU.
+To change them, copy `.env.example` to `.env` and pass `--env-file .env` to Uvicorn.
+Relative paths resolve against this repo. Use one worker; each worker would load
+its own model. Development reloads restart the server and load resources again.
+
+### Call inference directly
+
+```python
+from pathlib import Path
+import torch
+from inference import load_model, load_match, compute_trace
+
+# Load once; reuse model, vocab, and form_index for subsequent matches.
+device = torch.device("cpu")
+model, vocab, form_index = load_model(Path("data/encoder_decoder_checkpoint.pt"), device)
+match = load_match(Path("data/matches.db"), "335982")
+result = compute_trace(model, vocab, form_index, match, device)
+print(result["innings2"][-1]["batting_team_win_prob"])
+```
+
+`load_match_index()` loads metadata only; `load_match()` fetches one full match.
+Traces contain both innings. Each probability refers to that innings' batting
+team. Over numbers start at zero; delivery indices start at one and include
+illegal deliveries. The final next-ball query uses placeholder players and is
+marked `next_ball_query_known=False`. These are historical replay predictions.
+
+### Docker and checks
+
+The Dockerfile is ready for later use. The checkpoint and database are ignored by
+Git, so supply them locally before building:
+
+```bash
+docker build -t jaffa .
+docker run --rm -p 8000:8000 jaffa
+```
+
+To run the small set of startup and inference checks:
+
+```bash
+.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python -m unittest discover -s tests -v
+```
