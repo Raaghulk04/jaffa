@@ -5,6 +5,7 @@
 !api.py
 !inference.py
 !simulation.py
+!changes.py
 !match_tensors.py
 !jobs.py
 !schemas.py

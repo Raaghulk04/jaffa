@@ -99,22 +99,28 @@ def get_trace(match_id: str):
 def simulate(body: SimulationRequest):
     """Run a simulation and return its result when computation finishes."""
     match = get_match(body.match_id)
+    from_over = body.from_over if body.from_over is not None else 6
+    change = body.change.model_dump() if body.change else None
     innings = [inn for inn in match["innings"] if not inn.get("super_over", False)]
     deliveries = [
         d for over in innings[body.from_innings - 1].get("overs", [])
-        if over["over"] < body.from_over for d in over.get("deliveries", [])
+        if over["over"] < from_over for d in over.get("deliveries", [])
     ]
     legal_balls = sum(
         "wides" not in d.get("extras", {}) and "noballs" not in d.get("extras", {})
         for d in deliveries
     )
-    if legal_balls < body.from_over * 6:
+    if not (change and change["type"].startswith("delivery_")) and legal_balls < from_over * 6:
         raise HTTPException(status_code=422, detail="Checkpoint exceeds completed overs in this innings")
     with app.state.inference_lock:
-        return run_simulation(
-            app.state.model, app.state.vocab, app.state.form_index, match,
-            body.from_innings, body.from_over, body.num_sims, body.seed, app.state.device,
-        )
+        try:
+            return run_simulation(
+                app.state.model, app.state.vocab, app.state.form_index, match,
+                body.from_innings, from_over, body.num_sims, body.seed, app.state.device,
+                **({"change": change} if change else {}),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 app.include_router(router)

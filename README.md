@@ -146,7 +146,8 @@ The foundation has three responsibilities:
 `simulation.py` holds the batched rollout engine. `match_tensors.py` prepares model
 inputs for traces and simulations. `inference.py` keeps the loading and prediction
 entry points and re-exports `run_simulation()` so existing imports still work.
-`schemas.py` validates simulation inputs. `jobs.py` is a placeholder for later.
+`schemas.py` validates simulation inputs. `changes.py` validates and applies one
+historical edit before encoding the retained history. `jobs.py` is a placeholder.
 
 ### Understand startup
 
@@ -198,8 +199,84 @@ return 404; invalid inputs or matches without two regular innings return 422.
 The simulation request waits for the result. Model calls run one at a time in
 worker threads, while health and metadata endpoints remain available.
 
-These initial endpoints are for local development. Authentication, CORS,
-background jobs, and what-if changes are deferred.
+These initial endpoints are for local development. Authentication, CORS, and
+background jobs are deferred.
+
+### One what-if change per simulation
+
+Add one optional `change` object to `POST /v1/simulations`. Choose a single change
+type. Requests without a change still run an ordinary historical simulation.
+
+To replace one legal delivery with two runs:
+
+```json
+{
+  "match_id": "335982",
+  "from_innings": 2,
+  "num_sims": 20,
+  "change": {
+    "type": "delivery_runs",
+    "delivery_index": 61,
+    "runs": 2
+  }
+}
+```
+
+`delivery_index` is the one-based index within the innings, including wides and
+no-balls. The trace endpoint exposes it for every delivery. Index 61 is not
+necessarily cricket notation 10.1, because earlier illegal deliveries also count.
+The selected delivery must be legal. Replacement batter runs can be 0, 1, 2, 3,
+4, or 6; existing extras and wickets on that delivery are replaced.
+
+To replace a delivery with a wicket, use this `change` object instead:
+
+```json
+{
+  "type": "delivery_wicket",
+  "delivery_index": 61,
+  "incoming_batter": "EXACT NAME FROM THIS MATCH"
+}
+```
+
+The incoming batter is required. Use an exact player name from the match's
+`info.players` roster. They must belong to the batting side, must not have already
+batted or been dismissed, and must not have been replaced out in the retained
+history. This first version models the edited delivery as the striker being
+bowled for zero runs. An incoming batter cannot be specified for a tenth wicket,
+so that edit is rejected. Returning retired batters and new Impact substitutions
+are not part of this change type. Eligibility uses the recorded match squad and
+known substitutions; the source data does not separately identify every starting
+XI and unused bench player.
+
+For both delivery edits, omit `from_over`: the selected delivery defines the
+checkpoint. The simulator rebuilds scoreboard, momentum, player, and chase-state
+features after the edited ball, then generates the remaining deliveries.
+
+To select the bowler for the eighth over, retain seven completed overs:
+
+```json
+{
+  "match_id": "335982",
+  "from_innings": 2,
+  "from_over": 7,
+  "num_sims": 20,
+  "change": {
+    "type": "next_over_bowler",
+    "bowler": "EXACT NAME FROM THE FIELDING SIDE"
+  }
+}
+```
+
+`from_over` is required for bowling changes. The player must be in the fielding
+side's recorded roster, must not be replaced out, cannot bowl consecutive overs,
+and must have enough quota left for the next over. A completed innings cannot
+accept a bowling change. The chosen bowler bowls that whole over, including
+extras; later overs use the normal selection logic. Invalid changes return 422.
+
+The response includes `change` and `checkpoint` with the edited score, wickets,
+legal-ball count, batters, and current/forced bowler. Original match data is not
+modified. Future recorded deliveries do not feed simulation inputs or bowling
+selection. Historical results are retained only as comparison metadata.
 
 The defaults use `data/encoder_decoder_checkpoint.pt`, `data/matches.db`, and CPU.
 To change them, copy `.env.example` to `.env` and pass `--env-file .env` to Uvicorn.

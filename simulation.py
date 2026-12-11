@@ -25,7 +25,8 @@ from dataset import (
     overs_to_balls,
 )
 from encoder import InningsEncoderDecoder
-from match_tensors import build_match_tensors
+from changes import available_players, prepare_scenario
+from match_tensors import build_innings_tensors
 from player_stats import PlayerFormIndex
 
 OUTCOME_RUNS_MAP = (0, 1, 2, 3, 4, 6, 0)
@@ -51,7 +52,7 @@ def _select_phase_bowler(
         if b != prev_bowler and bowler_balls_used[b] < max_balls_per_bowler
     ]
     if not eligible:
-        eligible = [b for b in candidate_bowlers if b != prev_bowler] or candidate_bowlers
+        raise ValueError("No eligible bowler remains within the bowling quota")
 
     def score_bowler(b: str) -> tuple[float, int]:
         if form_index is not None:
@@ -79,104 +80,71 @@ def _empty_seq_batch(device: torch.device) -> dict[str, torch.Tensor]:
 
 
 def _prepare_innings_prefix(
-    inn: dict[str, Any],
-    seq_b: dict[str, torch.Tensor],
-    sb: list[tuple[int, int, int, int]],
-    batting_xi: list[str],
-    defending_xi: list[str],
-    from_over: int,
-    form_index: PlayerFormIndex | None,
-    match_date: str,
-    match_id: str,
-    post_impact: bool,
-    device: torch.device,
+    inn: dict[str, Any], seq_b: dict[str, torch.Tensor],
+    sb: list[tuple[int, int, int, int]], batting_xi: list[str], defending_xi: list[str],
+    from_over: int, form_index: PlayerFormIndex | None, match_date: str,
+    match_id: str, post_impact: bool, device: torch.device,
+    prefix_len: int | None = None, incoming_batter: str | None = None,
 ) -> dict[str, Any]:
-    """Extract prefix tensors and exact cricket state at the end of `from_over`."""
-    prefix_len = 0
-    if from_over > 0:
-        for idx, (ov_num, _, _, _) in enumerate(sb):
-            if ov_num < from_over:
-                prefix_len = idx + 1
-
-    observed_bowlers: list[str] = []
-    for ov in inn.get("overs", []):
-        for d in ov.get("deliveries", []):
-            if d["bowler"] not in observed_bowlers:
-                observed_bowlers.append(d["bowler"])
-    if len(observed_bowlers) < 5:
-        for p in defending_xi:
-            if p not in observed_bowlers:
-                if (
-                    form_index is None
-                    or form_index.get_player_summary(p, match_date, match_id)[4] > 0.1
-                ):
-                    observed_bowlers.append(p)
-    if not observed_bowlers:
-        observed_bowlers = defending_xi[:5] or ["Unknown"]
-
-    prefix_batters_seen: set[str] = set()
+    """Reconstruct the state after the last retained delivery, including strike changes."""
+    if prefix_len is None:
+        prefix_len = sum(1 for over, *_ in sb if over < from_over)
+    prefix = [d for over in inn.get("overs", []) for d in over.get("deliveries", [])][:prefix_len]
+    seen = {p for d in prefix for p in (d["batter"], d["non_striker"])}
+    seen.update(w["player_out"] for d in prefix for w in d.get("wickets", []))
+    remaining = [p for p in batting_xi if p not in seen]
     bowler_balls: dict[str, int] = defaultdict(int)
-    striker_name = batting_xi[0] if batting_xi else "Unknown"
-    non_striker_name = batting_xi[1] if len(batting_xi) > 1 else striker_name
-    last_bowler: str | None = None
-    impact_used = False
-    recent_runs: deque[int] = deque(maxlen=12)
-    recent_wkts: deque[int] = deque(maxlen=12)
+    for delivery in prefix:
+        if not ({"wides", "noballs"} & delivery.get("extras", {}).keys()):
+            bowler_balls[delivery["bowler"]] += 1
 
-    if prefix_len > 0:
-        seen_count = 0
-        for ov in inn.get("overs", []):
-            for d in ov.get("deliveries", []):
-                if seen_count >= prefix_len:
-                    break
-                prefix_batters_seen.add(d["batter"])
-                prefix_batters_seen.add(d["non_striker"])
-                striker_name = d["batter"]
-                non_striker_name = d["non_striker"]
-                last_bowler = d["bowler"]
-                ext = d.get("extras", {})
-                if "wides" not in ext and "noballs" not in ext:
-                    bowler_balls[last_bowler] += 1
-                recent_runs.append(int(d.get("runs", {}).get("total", 0)))
-                recent_wkts.append(1 if d.get("wickets") else 0)
-                for r in d.get("replacements", {}).get("match", []):
-                    if r.get("reason") == "impact_player" and r.get("team") == inn["team"]:
-                        impact_used = True
-                seen_count += 1
-            if seen_count >= prefix_len:
-                break
-
-        cur_seq = {k: v[:, :prefix_len].clone() for k, v in seq_b.items()}
-        init_over, init_score, init_wkts, init_legal_balls = sb[prefix_len - 1]
-        current_over_bowler = None if init_legal_balls % 6 == 0 else last_bowler
+    score, wickets, legal_balls = sb[prefix_len - 1][1:] if prefix_len else (0, 0, 0)
+    last_bowler = prefix[-1]["bowler"] if prefix else None
+    if prefix:
+        last = prefix[-1]
+        striker, non_striker = last["batter"], last["non_striker"]
+        for wicket in last.get("wickets", []):
+            next_batter = incoming_batter or (remaining[0] if remaining else "Unknown")
+            if next_batter in remaining:
+                remaining.remove(next_batter)
+            if wicket["player_out"] == striker:
+                striker = next_batter
+            elif wicket["player_out"] == non_striker:
+                non_striker = next_batter
+        extras = last.get("extras", {})
+        rotation_runs = last["runs"]["total"] - int("wides" in extras) - int("noballs" in extras)
+        if not last.get("wickets") and rotation_runs % 2:
+            striker, non_striker = non_striker, striker
+        legal = not ({"wides", "noballs"} & extras.keys())
+        over_finished = legal and legal_balls % 6 == 0
+        if over_finished:
+            striker, non_striker = non_striker, striker
+        current_bowler = None if over_finished else last_bowler
     else:
-        prefix_batters_seen.update([striker_name, non_striker_name])
-        cur_seq = _empty_seq_batch(device)
-        init_over, init_score, init_wkts, init_legal_balls = 0, 0, 0, 0
-        current_over_bowler = None
+        striker = batting_xi[0] if batting_xi else "Unknown"
+        non_striker = batting_xi[1] if len(batting_xi) > 1 else striker
+        remaining = [p for p in batting_xi if p not in (striker, non_striker)]
+        current_bowler = None
 
-    remaining_batters = [p for p in batting_xi if p not in prefix_batters_seen]
-    impact_sub_candidate: str | None = None
-    if post_impact and not impact_used and len(batting_xi) > 11 and remaining_batters:
-        impact_sub_candidate = remaining_batters.pop(-1)
-
+    impact_used = any(
+        r.get("reason") == "impact_player" and r.get("team") == inn["team"]
+        for d in prefix for r in d.get("replacements", {}).get("match", [])
+    )
+    impact_candidate = remaining.pop(-1) if post_impact and not impact_used and len(batting_xi) > 11 and remaining else None
+    # Use only observed history and the supplied squad, never future recorded bowlers.
+    bowlers = list(dict.fromkeys([d["bowler"] for d in prefix if d["bowler"] in defending_xi] + defending_xi))
     return {
-        "cur_seq": cur_seq,
+        "cur_seq": {k: v[:, :prefix_len].clone() for k, v in seq_b.items()} if prefix_len else _empty_seq_batch(device),
         "prefix_len": prefix_len,
-        "init_over": init_over,
-        "score": init_score,
-        "wkts": init_wkts,
-        "legal_balls": init_legal_balls,
-        "striker": striker_name,
-        "non_striker": non_striker_name,
-        "batter_queue": remaining_batters,
-        "bowler_balls": bowler_balls,
-        "observed_bowlers": observed_bowlers,
-        "prev_bowler": last_bowler,
-        "current_over_bowler": current_over_bowler,
-        "impact_candidate": impact_sub_candidate,
-        "recent_runs": recent_runs,
-        "recent_wkts": recent_wkts,
+        "init_over": sb[prefix_len - 1][0] if prefix_len else 0,
+        "score": score, "wkts": wickets, "legal_balls": legal_balls,
+        "striker": striker, "non_striker": non_striker,
+        "batter_queue": remaining, "bowler_balls": bowler_balls,
+        "observed_bowlers": bowlers,
+        "prev_bowler": last_bowler, "current_over_bowler": current_bowler,
+        "impact_candidate": impact_candidate,
+        "recent_runs": deque((d["runs"]["total"] for d in prefix[-12:]), maxlen=12),
+        "recent_wkts": deque((int(bool(d.get("wickets"))) for d in prefix[-12:]), maxlen=12),
     }
 
 
@@ -281,7 +249,7 @@ def _rollout_innings_batched(
             next_ov = legal_balls[i] // 6
             b_idx = legal_balls[i] % 6
             next_b_in_ov = b_idx + 1
-            if b_idx == 0 or cur_over_bowlers[i] is None:
+            if cur_over_bowlers[i] is None:
                 cur_over_bowlers[i] = _select_phase_bowler(
                     over_num=next_ov,
                     prev_bowler=prev_bowlers[i],
@@ -292,7 +260,7 @@ def _rollout_innings_batched(
                     match_date=match_date,
                     match_id=match_id,
                 )
-                prev_bowlers[i] = cur_over_bowlers[i]
+            prev_bowlers[i] = cur_over_bowlers[i]
 
             bowler_name = cur_over_bowlers[i] or "Unknown"
             pp_flag = 1.0 if is_in_powerplay(next_ov, next_b_in_ov, powerplays) else 0.0
@@ -387,6 +355,7 @@ def _rollout_innings_batched(
 
             if is_legal and legal_balls[i] % 6 == 0:
                 strikers[i], non_strikers[i] = non_strikers[i], strikers[i]
+                cur_over_bowlers[i] = None
 
             t_runs = target_runs_list[i]
             balls_rem = max(target_balls - legal_balls[i], 0)
@@ -467,6 +436,21 @@ def _rollout_innings_batched(
     return scores, extras_counts, cur_seq
 
 
+def _set_next_bowler(state, bowler, quota, total_balls, target):
+    if bowler is None:
+        return
+    if state["wkts"] >= 10 or state["legal_balls"] >= total_balls or (target and state["score"] >= target):
+        raise ValueError("This innings has ended; no next over can be bowled")
+    if state["legal_balls"] % 6 or state["current_over_bowler"] is not None:
+        raise ValueError("A bowling change requires a completed-over checkpoint")
+    if bowler == state["prev_bowler"]:
+        raise ValueError("A bowler cannot bowl consecutive overs")
+    required = min(6, total_balls - state["legal_balls"])
+    if state["bowler_balls"][bowler] + required > quota:
+        raise ValueError("Bowler has insufficient bowling quota for the next over")
+    state["current_over_bowler"] = bowler
+
+
 @torch.inference_mode()
 def run_simulation(
     model: InningsEncoderDecoder,
@@ -478,6 +462,7 @@ def run_simulation(
     num_sims: int,
     seed: int,
     device: torch.device,
+    change: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run batched Monte Carlo simulation from Innings 1 (including Ball 1) or Innings 2."""
     if from_innings not in (1, 2):
@@ -488,6 +473,12 @@ def run_simulation(
         raise ValueError("from_over must be non-negative")
     t0 = time.perf_counter()
     rng = torch.Generator(device=device).manual_seed(seed)
+    # Historical total is reported for comparison only, never used for a first-innings rollout.
+    historical_first = next(i for i in match["innings"] if not i.get("super_over", False))
+    actual_inn1 = sum(d["runs"]["total"] for o in historical_first["overs"] for d in o["deliveries"])
+    match, prefix_len, incoming_batter, forced_bowler = prepare_scenario(
+        match, from_innings, from_over, change,
+    )
     info = match["info"]
     match_id = match.get("match_id", "")
     match_date = info.get("date", "")
@@ -514,26 +505,35 @@ def run_simulation(
     ) else 0.0
     toss_bat_2 = 1.0 - toss_bat_1
 
-    enc_b, dec_b, _, _, sb1, sb2, actual_inn1 = build_match_tensors(
-        match, vocab, form_index, device
+    enc_b, _, sb1, _ = build_innings_tensors(
+        inns[0], 0, info, vocab, match_id, form_index, device,
+    )
+    dec_b, _, sb2, _ = build_innings_tensors(
+        inns[1], 1, info, vocab, match_id, form_index, device,
     )
 
-    xi1 = list(info.get("players", {}).get(team1, []))
-    xi2 = list(info.get("players", {}).get(team2, []))
+    xi1 = available_players(match, team1)
+    xi2 = available_players(match, team2)
     pp1 = inns[0].get("powerplays", [{"from": 0.1, "to": 5.6, "type": "mandatory"}])
     pp2 = inns[1].get("powerplays", [{"from": 0.1, "to": 5.6, "type": "mandatory"}])
 
     target_info = inns[1].get("target", {})
     actual_target_runs = int(target_info.get("runs", actual_inn1 + 1))
-    target_overs = float(target_info.get("overs", 20))
+    scheduled_overs = float(info.get("overs", 20))
+    target_overs = float(target_info.get("overs", scheduled_overs))
     target_balls = overs_to_balls(target_overs)
     max_balls_per_bowler = max(6, math.ceil(target_overs / 5.0) * 6)
+    checkpoint_label = f"delivery {prefix_len}" if change and change["type"].startswith("delivery_") else f"over {from_over}"
 
     if from_innings == 1:
         state1 = _prepare_innings_prefix(
             inns[0], enc_b, sb1, xi1, xi2, from_over,
-            form_index, match_date, match_id, post_impact, device
+            form_index, match_date, match_id, post_impact, device,
+            prefix_len=prefix_len, incoming_batter=incoming_batter,
         )
+        checkpoint = state1
+        _set_next_bowler(state1, forced_bowler, max(6, math.ceil(scheduled_overs / 5) * 6),
+                         overs_to_balls(scheduled_overs), 0)
         state2_empty = _prepare_innings_prefix(
             inns[1], dec_b, sb2, xi2, xi1, 0,
             form_index, match_date, match_id, post_impact, device
@@ -541,7 +541,8 @@ def run_simulation(
         inn1_scores, ext1_list, sim_enc = _rollout_innings_batched(
             model, vocab, form_index, state1, num_sims, 0, team1_id, team2_id,
             venue_id, venue_par_norm, toss_bat_1, post_impact_flag,
-            pp1, [0] * num_sims, 120, 24, match_date, match_id, rng, device
+            pp1, [0] * num_sims, overs_to_balls(scheduled_overs),
+            max(6, math.ceil(scheduled_overs / 5) * 6), match_date, match_id, rng, device
         )
         sim_targets = [s + 1 for s in inn1_scores]
         enc_out = model.encoder(sim_enc)
@@ -556,14 +557,18 @@ def run_simulation(
         wins_team2 = sum(1 for s2, tgt in zip(inn2_scores, sim_targets) if s2 >= tgt)
         extras_total = sum(ext1_list) + sum(ext2_list)
         desc = (
-            f"Full-match batched simulation from Innings 1 over {from_over} "
+            f"Full-match batched simulation from Innings 1 {checkpoint_label} "
             f"({state1['score']}/{state1['wkts']} in {state1['legal_balls']} balls)"
         )
     else:
         state2 = _prepare_innings_prefix(
             inns[1], dec_b, sb2, xi2, xi1, from_over,
-            form_index, match_date, match_id, post_impact, device
+            form_index, match_date, match_id, post_impact, device,
+            prefix_len=prefix_len, incoming_batter=incoming_batter,
         )
+        checkpoint = state2
+        _set_next_bowler(state2, forced_bowler, max_balls_per_bowler,
+                         target_balls, actual_target_runs)
         enc_out = model.encoder(enc_b)
         memory = enc_out["sequence_output"].expand(num_sims, -1, -1)
         enc_mask = enc_b["attention_mask"].expand(num_sims, -1)
@@ -579,7 +584,7 @@ def run_simulation(
         wins_team2 = sum(1 for s2 in inn2_scores if s2 >= actual_target_runs)
         extras_total = sum(ext2_list)
         desc = (
-            f"Chase batched simulation from Innings 2 over {from_over} "
+            f"Chase batched simulation from Innings 2 {checkpoint_label} "
             f"({state2['score']}/{state2['wkts']} in {state2['legal_balls']} balls, Target {actual_target_runs})"
         )
 
@@ -602,4 +607,12 @@ def run_simulation(
         "inn1_scores": inn1_scores,
         "inn2_scores": inn2_scores,
         "elapsed_sec": elapsed,
+        "change": change,
+        "checkpoint": {
+            "innings": from_innings, "delivery_index": prefix_len,
+            "score": checkpoint["score"], "wickets": checkpoint["wkts"],
+            "legal_balls": checkpoint["legal_balls"],
+            "striker": checkpoint["striker"], "non_striker": checkpoint["non_striker"],
+            "next_bowler": checkpoint["current_over_bowler"],
+        },
     }

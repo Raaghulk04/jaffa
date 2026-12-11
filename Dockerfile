@@ -12,7 +12,7 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 RUN useradd --create-home --uid 10001 jaffa
-COPY api.py inference.py simulation.py match_tensors.py jobs.py schemas.py simulate_chase.py encoder.py dataset.py player_stats.py ./
+COPY api.py inference.py simulation.py changes.py match_tensors.py jobs.py schemas.py simulate_chase.py encoder.py dataset.py player_stats.py ./
 # Supply these ignored artifacts before building; no training data is copied.
 COPY data/encoder_decoder_checkpoint.pt data/matches.db ./data/
 

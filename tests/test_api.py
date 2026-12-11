@@ -11,6 +11,7 @@ import httpx
 import torch
 
 from api import BASE_DIR, app
+from changes import available_players, prepare_scenario
 
 
 class EndpointTests(unittest.IsolatedAsyncioTestCase):
@@ -20,10 +21,15 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
         self.database = Path(self.temp.name) / "matches.db"
         self.match = {
             "match_id": "one",
-            "info": {"date": "2024-01-01", "teams": ["A", "B"]},
+            "info": {
+                "date": "2024-01-01", "teams": ["A", "B"],
+                "players": {t: [f"{t}{i}" for i in range(1, 12)] for t in ("A", "B")},
+            },
             "innings": [
                 {"team": team, "overs": [{"over": 0, "deliveries": [
-                    {"runs": {"total": 1}, "extras": {}} for _ in range(6)
+                    {"batter": f"{team}1", "non_striker": f"{team}2",
+                     "bowler": "B1" if team == "A" else "A1",
+                     "runs": {"total": 1}, "extras": {}} for _ in range(6)
                 ]}]}
                 for team in ("A", "B")
             ],
@@ -113,6 +119,28 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(response.status_code, 422, response.text)
             simulate.assert_not_called()
 
+    async def test_delivery_change_is_forwarded_without_over_checkpoint(self):
+        change = {"type": "delivery_wicket", "delivery_index": 2, "incoming_batter": "B3"}
+        with patch("api.run_simulation", return_value={"checkpoint": {"wickets": 1}}) as simulate:
+            response = await self.client.post("/v1/simulations", json={"match_id": "one", "change": change})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(simulate.call_args.kwargs["change"], change)
+
+    async def test_invalid_player_and_missing_wicket_batter_return_422(self):
+        invalid = [
+            {"type": "delivery_wicket", "delivery_index": 2},
+            {"type": "delivery_wicket", "delivery_index": 2, "incoming_batter": "A3"},
+            {"type": "delivery_wicket", "delivery_index": 2, "incoming_batter": "B1"},
+            {"type": "next_over_bowler", "bowler": "B3"},
+        ]
+        for change in invalid:
+            body = {"match_id": "one", "change": change}
+            if change["type"] == "next_over_bowler":
+                body["from_over"] = 0
+            with self.subTest(change=change):
+                response = await self.client.post("/v1/simulations", json=body)
+                self.assertEqual(response.status_code, 422, response.text)
+
     async def test_openapi_includes_routes_and_input_schema(self):
         schema = (await self.client.get("/openapi.json")).json()
         self.assertEqual(set(schema["paths"]), {
@@ -141,7 +169,9 @@ class RealEndpointTests(unittest.IsolatedAsyncioTestCase):
                     listing = await client.get("/v1/matches", params={"limit": 1})
                     self.assertEqual(listing.status_code, 200)
                     match_id = listing.json()["matches"][0]["match_id"]
-                    self.assertEqual((await client.get(f"/v1/matches/{match_id}")).status_code, 200)
+                    details = await client.get(f"/v1/matches/{match_id}")
+                    self.assertEqual(details.status_code, 200)
+                    match = details.json()
                     trace = await client.get(f"/v1/matches/{match_id}/trace")
                     self.assertEqual(trace.status_code, 200, trace.text)
                     self.assertTrue(trace.json()["innings2"])
@@ -150,6 +180,35 @@ class RealEndpointTests(unittest.IsolatedAsyncioTestCase):
                     })
                     self.assertEqual(simulation.status_code, 200, simulation.text)
                     self.assertEqual(len(simulation.json()["inn2_scores"]), 2)
+                    chase = [d for over in match["innings"][1]["overs"] for d in over["deliveries"]]
+                    delivery_index = next(
+                        i for i, d in enumerate(chase, 1)
+                        if not ({"wides", "noballs"} & d.get("extras", {}).keys())
+                    )
+                    scenario, *_ = prepare_scenario(match, 2, 0, {
+                        "type": "delivery_runs", "delivery_index": delivery_index, "runs": 0,
+                    })
+                    batting_team = scenario["innings"][1]["team"]
+                    players = available_players(scenario, batting_team)
+                    used = {p for d in chase[:delivery_index] for p in (d["batter"], d["non_striker"])}
+                    incoming = next(p for p in players if p not in used)
+                    wicket = await client.post("/v1/simulations", json={
+                        "match_id": match_id, "num_sims": 2,
+                        "change": {"type": "delivery_wicket", "delivery_index": delivery_index, "incoming_batter": incoming},
+                    })
+                    self.assertEqual(wicket.status_code, 200, wicket.text)
+                    wickets_before = sum(bool(d.get("wickets")) for d in chase[:delivery_index - 1])
+                    self.assertEqual(wicket.json()["checkpoint"]["wickets"], wickets_before + 1)
+                    self.assertIn(incoming, (wicket.json()["checkpoint"]["striker"], wicket.json()["checkpoint"]["non_striker"]))
+                    fielding_team = scenario["innings"][0]["team"]
+                    start, *_ = prepare_scenario(match, 2, 0)
+                    bowler = available_players(start, fielding_team)[0]
+                    bowling = await client.post("/v1/simulations", json={
+                        "match_id": match_id, "from_over": 0, "num_sims": 2,
+                        "change": {"type": "next_over_bowler", "bowler": bowler},
+                    })
+                    self.assertEqual(bowling.status_code, 200, bowling.text)
+                    self.assertEqual(bowling.json()["checkpoint"]["next_bowler"], bowler)
                     load.assert_called_once()
 
 
